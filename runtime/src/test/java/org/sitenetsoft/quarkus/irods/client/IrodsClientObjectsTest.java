@@ -12,10 +12,8 @@ import java.util.concurrent.TimeUnit;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjInfo_PI;
-import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjInp_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.ModDataObjMeta_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.Genquery2Input_PI;
-import org.irods.irods4j.low_level.protocol.packing_instructions.OpenedDataObjInp_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -30,9 +28,11 @@ import org.sitenetsoft.quarkus.irods.client.model.IrodsDataObjectStat;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsObjectType;
 import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
 import org.sitenetsoft.quarkus.irods.client.model.TouchOptions;
+import org.sitenetsoft.quarkus.irods.client.model.WriteOptions;
 import org.sitenetsoft.quarkus.irods.client.testing.IrodsServerFixture;
 import org.sitenetsoft.quarkus.irods.client.testing.RealServer;
 
+import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
@@ -195,32 +195,10 @@ class IrodsClientObjectsTest {
         assertThat(rows).hasSize(2);
     }
 
-    /**
-     * Creates a data object with real bytes through raw legacy calls, because touch makes an object
-     * with no file behind it and write() only arrives in Task 10: create (601) returns a descriptor
-     * as intInfo, write (676) sends the bytes as payload, close (673) finishes it.
-     */
+    /** Creates a data object with real bytes (touch makes an object with no file behind it). */
     private static void createWithContent(String path, String text) {
-        byte[] data = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        client.withConnection(conn -> {
-            DataObjInp_PI create = new DataObjInp_PI();
-            create.objPath = path;
-            create.createMode = 0644;
-            create.openFlags = DataObjInp_PI.OpenFlags.O_RDWR;
-            create.KeyValPair_PI = new Kvp().build();
-            return conn.request(601, create, Buffer.buffer()).flatMap(created -> {
-                OpenedDataObjInp_PI write = new OpenedDataObjInp_PI();
-                write.l1descInx = created.intInfo();
-                write.len = data.length;
-                write.KeyValPair_PI = new Kvp().build();
-                return conn.request(ApiNumbers.DATA_OBJ_WRITE, write, Buffer.buffer(data)).flatMap(w -> {
-                    OpenedDataObjInp_PI close = new OpenedDataObjInp_PI();
-                    close.l1descInx = created.intInfo();
-                    close.KeyValPair_PI = new Kvp().build();
-                    return conn.request(673, close, Buffer.buffer());
-                });
-            }).replaceWithVoid();
-        }).await().atMost(TIMEOUT);
+        client.write(path, Multi.createFrom().item(Buffer.buffer(text)), WriteOptions.defaults())
+                .await().atMost(TIMEOUT);
     }
 
     @Test

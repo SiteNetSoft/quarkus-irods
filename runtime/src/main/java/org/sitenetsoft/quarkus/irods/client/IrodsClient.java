@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -21,16 +22,25 @@ import org.sitenetsoft.quarkus.irods.client.connection.ConnectionInfo;
 import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
 import org.sitenetsoft.quarkus.irods.client.internal.Keywords;
 import org.sitenetsoft.quarkus.irods.client.internal.Kvp;
+import org.sitenetsoft.quarkus.irods.client.io.DataObjectReader;
+import org.sitenetsoft.quarkus.irods.client.io.DataObjectWriter;
+import org.sitenetsoft.quarkus.irods.client.io.IrodsDataObjectStream;
 import org.sitenetsoft.quarkus.irods.client.model.ChecksumOptions;
 import org.sitenetsoft.quarkus.irods.client.model.CopyOptions;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsDataObjectStat;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsObjectType;
+import org.sitenetsoft.quarkus.irods.client.model.OpenMode;
+import org.sitenetsoft.quarkus.irods.client.model.OpenOptions;
+import org.sitenetsoft.quarkus.irods.client.model.ReadOptions;
 import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
 import org.sitenetsoft.quarkus.irods.client.model.TouchOptions;
+import org.sitenetsoft.quarkus.irods.client.model.WriteOptions;
+import org.sitenetsoft.quarkus.irods.client.model.WriteResult;
 import org.sitenetsoft.quarkus.irods.client.pool.IrodsConnector;
 import org.sitenetsoft.quarkus.irods.client.pool.IrodsPool;
 import org.sitenetsoft.quarkus.irods.client.pool.PoolStats;
 
+import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
@@ -224,6 +234,81 @@ public final class IrodsClient implements AutoCloseable {
         });
     }
 
+    // ---- Streaming ----------------------------------------------------------------------------
+
+    /**
+     * Opens a replica for low-level reads, writes and seeks. The returned stream holds one pooled
+     * connection until {@link IrodsDataObjectStream#close} has completed; always close it.
+     * {@code opts.resource} and {@code opts.replicaNumber} pick the replica, {@code
+     * opts.replicaToken} joins a replica another stream holds open for writing.
+     */
+    public Uni<IrodsDataObjectStream> open(String logicalPath, OpenMode mode, OpenOptions opts) {
+        return call(() -> {
+            requirePath(logicalPath);
+            Kvp keywords = new Kvp();
+            if (opts.resource() != null) {
+                keywords.put(Keywords.RESC_NAME, opts.resource());
+            }
+            if (opts.replicaNumber() != null) {
+                keywords.put(Keywords.REPL_NUM, String.valueOf(opts.replicaNumber()));
+            }
+            if (opts.replicaToken() != null) {
+                keywords.put(Keywords.REPLICA_TOKEN, opts.replicaToken());
+            }
+            return IrodsDataObjectStream.open(pool.acquire(), codec.json(), logicalPath, mode, keywords.build());
+        });
+    }
+
+    /**
+     * Reads a data object as chunks of at most {@code chunkSize} bytes, over one connection. A
+     * chunk is requested from the server only when the subscriber asks for one. Completes
+     * without items for an empty object or range. Cancelling closes the replica and releases
+     * the connection. A missing object fails with {@link IrodsNotFoundException}.
+     */
+    public Multi<Buffer> read(String logicalPath, ReadOptions opts) {
+        return callMulti(() -> {
+            requirePath(logicalPath);
+            if (opts.offset() < 0) {
+                throw new IllegalArgumentException("offset must not be negative: " + opts.offset());
+            }
+            if (opts.length() < ReadOptions.TO_END) {
+                throw new IllegalArgumentException("length must be -1 (to the end) or more: " + opts.length());
+            }
+            Kvp keywords = new Kvp();
+            if (opts.resource() != null) {
+                keywords.put(Keywords.RESC_NAME, opts.resource());
+            }
+            if (opts.replicaNumber() != null) {
+                keywords.put(Keywords.REPL_NUM, String.valueOf(opts.replicaNumber()));
+            }
+            Uni<IrodsDataObjectStream> opening = IrodsDataObjectStream.open(pool.acquire(), codec.json(),
+                    logicalPath, OpenMode.READ, keywords.build());
+            return DataObjectReader.read(opening, opts.offset(), opts.length(), options.chunkSize());
+        });
+    }
+
+    /**
+     * Writes {@code data} to a data object over one connection, creating it or replacing its
+     * content ({@code opts.append} writes after its end instead). Buffers are gathered into
+     * chunks of {@code chunkSize} bytes, one write request each; the next Buffer is requested
+     * only when the previous write is done. An empty {@code data} creates (or empties) the object.
+     * On failure or cancellation the replica is closed without updating its size.
+     */
+    public Uni<WriteResult> write(String logicalPath, Multi<Buffer> data, WriteOptions opts) {
+        return call(() -> {
+            requirePath(logicalPath);
+            // destRescName: the resource the new object (replica) goes to.
+            Kvp keywords = new Kvp();
+            if (opts.resource() != null) {
+                keywords.put(Keywords.DEST_RESC_NAME, opts.resource());
+            }
+            OpenMode mode = opts.append() ? OpenMode.WRITE_APPEND : OpenMode.WRITE_TRUNCATE;
+            Uni<IrodsDataObjectStream> opening = IrodsDataObjectStream.open(pool.acquire(), codec.json(),
+                    logicalPath, mode, keywords.build());
+            return DataObjectWriter.write(opening, logicalPath, data, options.chunkSize(), opts.computeChecksum());
+        });
+    }
+
     // ---- Collections --------------------------------------------------------------------------
 
     /** Creates a collection (rcCollCreate); {@code recursive} also creates missing parents, like imkdir -p. */
@@ -303,6 +388,29 @@ public final class IrodsClient implements AutoCloseable {
             Context caller = Vertx.currentContext();
             Uni<T> uni = operation.get();
             return caller == null ? uni : uni.emitOn(task -> caller.runOnContext(v -> task.run()));
+        });
+    }
+
+    /**
+     * {@link #call} for a Multi: items, the failure and the completion are re-emitted on the
+     * caller's Vert.x context, if there is one. Unlike {@code Multi.emitOn}, which asks its
+     * upstream for a batch of items in advance, this moves one item at a time and asks upstream
+     * for the next only when the subscriber does ({@code transformToUniAndConcatenate} does not
+     * prefetch), so the backpressure of {@link #read} reaches the server unchanged.
+     */
+    private <T> Multi<T> callMulti(Supplier<Multi<T>> operation) {
+        return Multi.createFrom().deferred(() -> {
+            Context caller = Vertx.currentContext();
+            Multi<T> multi = operation.get();
+            if (caller == null) {
+                return multi;
+            }
+            Executor onCaller = task -> caller.runOnContext(v -> task.run());
+            return multi
+                    .onItem().transformToUniAndConcatenate(item -> Uni.createFrom().item(item).emitOn(onCaller))
+                    .onFailure().recoverWithMulti(failure -> Uni.createFrom().<T>failure(failure)
+                            .emitOn(onCaller).toMulti())
+                    .onCompletion().call(() -> Uni.createFrom().voidItem().emitOn(onCaller));
         });
     }
 

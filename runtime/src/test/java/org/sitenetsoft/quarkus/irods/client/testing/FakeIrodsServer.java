@@ -153,6 +153,12 @@ public final class FakeIrodsServer {
         return encoder.encode(IrodsFrame.of("RODS_API_REPLY", intInfo, body, err, Buffer.buffer()));
     }
 
+    /** An encoded RODS_API_REPLY frame with no body and {@code bytes} as its binary section (a read reply). */
+    public Buffer replyWithBytes(int intInfo, Buffer bytes) {
+        Buffer empty = Buffer.buffer();
+        return encoder.encode(IrodsFrame.of("RODS_API_REPLY", intInfo, empty, empty, bytes));
+    }
+
     /** An encoded header-only frame of any type (e.g. a wrong reply type). */
     public Buffer frame(String type, int intInfo) {
         Buffer empty = Buffer.buffer();
