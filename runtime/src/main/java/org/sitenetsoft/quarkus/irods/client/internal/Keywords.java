@@ -17,6 +17,8 @@ public final class Keywords {
     public static final String REPLICA_TOKEN = IRODSKeywords.REPLICA_TOKEN;
     public static final String RECURSIVE_OPR = IRODSKeywords.RECURSIVE_OPR;
     public static final String VERIFY_CHKSUM = IRODSKeywords.VERIFY_CHKSUM;
+    /** "instance_name": which rule engine plugin instance runs a rule. */
+    public static final String INSTANCE_NAME = IRODSKeywords.INSTANCE_NAME;
 
     private Keywords() {
     }

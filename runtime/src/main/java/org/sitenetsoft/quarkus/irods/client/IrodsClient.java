@@ -6,11 +6,13 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -31,6 +33,11 @@ import org.irods.irods4j.low_level.protocol.packing_instructions.GenQueryOut_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.SpecificQueryInp_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.SqlResult_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.ExecCmdOut_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.ExecMyRuleInp_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.MsParamArray_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.MsParam_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.RHostAddr_PI;
 import org.sitenetsoft.quarkus.irods.client.codec.PiCodec;
 import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
 import org.sitenetsoft.quarkus.irods.client.connection.ConnectionInfo;
@@ -56,6 +63,8 @@ import org.sitenetsoft.quarkus.irods.client.model.QueryOptions;
 import org.sitenetsoft.quarkus.irods.client.model.Range;
 import org.sitenetsoft.quarkus.irods.client.model.ReadOptions;
 import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
+import org.sitenetsoft.quarkus.irods.client.model.RuleOptions;
+import org.sitenetsoft.quarkus.irods.client.model.RuleResult;
 import org.sitenetsoft.quarkus.irods.client.model.SpecificQueryResult;
 import org.sitenetsoft.quarkus.irods.client.model.TouchOptions;
 import org.sitenetsoft.quarkus.irods.client.model.WriteOptions;
@@ -93,6 +102,10 @@ public final class IrodsClient implements AutoCloseable {
     private static final int SPECIFIC_QUERY_PAGE_ROWS = 256;
 
     private final IrodsClientOptions options;
+    /** The output name that asks the server to return the rule's stdout and stderr buffers. */
+    private static final String RULE_EXEC_OUT = "ruleExecOut";
+    private static final Pattern RULE_VARIABLE = Pattern.compile("\\*[A-Za-z0-9_]+");
+
     private final PiCodec codec = new PiCodec();
     private final IrodsConnector connector;
     private final IrodsPool pool;
@@ -792,6 +805,128 @@ public final class IrodsClient implements AutoCloseable {
                 })
                 .onFailure(e -> e instanceof IrodsException ie && "CAT_NO_ROWS_FOUND".equals(ie.codeName()))
                 .recoverWithItem(rows);
+    }
+
+    // ---- Rules --------------------------------------------------------------------------------
+
+    /**
+     * Runs rule-language code on the server (rcExecMyRule, API 625) and returns the requested
+     * output variables plus what the rule wrote to stdout and stderr.
+     * <p>
+     * <b>Security:</b> {@code ruleText} is executed as code, with the privileges of the
+     * authenticated user, and is not sanitised. Never build it from untrusted input. Pass data
+     * through {@code inputs} instead: values travel as separate string parameters and are never
+     * part of the rule text.
+     * <p>
+     * {@code inputs} maps rule variable names to values; {@code outputs} lists the variables to
+     * read back after the rule ran. Every name must be {@code *name} (a star, then letters,
+     * digits or underscore), otherwise {@link IllegalArgumentException}. Either may be null for
+     * none. A requested output the server does not return fails with {@link IrodsException}
+     * (no partial result); an output returned but not requested is ignored. A failing rule
+     * (for example {@code fail(-1000)}) fails with an {@link IrodsException} carrying the
+     * server's negative code.
+     */
+    public Uni<RuleResult> executeRule(String ruleText, Map<String, String> inputs, List<String> outputs,
+            RuleOptions opts) {
+        return call(() -> {
+            if (ruleText == null || ruleText.isBlank()) {
+                throw new IllegalArgumentException("ruleText must not be blank");
+            }
+            Map<String, String> in = inputs == null ? Map.of() : inputs;
+            List<String> out = outputs == null ? List.of() : outputs;
+            for (String name : in.keySet()) {
+                requireRuleVariable(name);
+            }
+            for (String name : out) {
+                requireRuleVariable(name);
+            }
+            for (String value : in.values()) {
+                if (value == null) {
+                    throw new IllegalArgumentException("rule input values must not be null");
+                }
+            }
+            RuleOptions options = opts == null ? RuleOptions.defaults() : opts;
+
+            // Adapted from irods4j IRODSRules.executeRule (BSD-3-Clause).
+            ExecMyRuleInp_PI input = new ExecMyRuleInp_PI();
+            input.RHostAddr_PI = new RHostAddr_PI(); // unused by the server but required on the wire
+            // The rule language needs the "@external rule { ... }" wrapper to treat the text as a rule body.
+            input.myRule = "@external rule { " + ruleText + " }";
+            input.KeyValPair_PI = new Kvp().put(Keywords.INSTANCE_NAME, options.ruleEngineInstance()).build();
+            // Output variables to return, "%"-separated; "ruleExecOut" asks for stdout and stderr.
+            List<String> wanted = new ArrayList<>(new LinkedHashSet<>(out));
+            List<String> descriptor = new ArrayList<>(wanted);
+            descriptor.add(RULE_EXEC_OUT);
+            input.outParamDesc = String.join("%", descriptor);
+            // Inputs are STR_PI parameters, so a value can never become rule text.
+            input.MsParamArray_PI = new MsParamArray_PI();
+            input.MsParamArray_PI.MsParam_PI = new ArrayList<>();
+            for (Map.Entry<String, String> e : in.entrySet()) {
+                MsParam_PI param = new MsParam_PI();
+                param.label = e.getKey();
+                param.type = "STR_PI";
+                STR_PI str = new STR_PI();
+                str.myStr = e.getValue();
+                param.inOutStruct = str;
+                input.MsParamArray_PI.MsParam_PI.add(param);
+            }
+            input.MsParamArray_PI.paramLen = input.MsParamArray_PI.MsParam_PI.size();
+
+            return pool.withConnection(conn -> conn.request(ApiNumbers.EXEC_MY_RULE, input, Buffer.buffer()))
+                    .map(reply -> ruleResult(reply.body(MsParamArray_PI.class), wanted));
+        });
+    }
+
+    /** Picks the requested outputs and the stdout/stderr buffers out of a rule's reply parameters. */
+    private static RuleResult ruleResult(MsParamArray_PI reply, List<String> wanted) {
+        Map<String, String> values = new LinkedHashMap<>();
+        String stdout = "";
+        String stderr = "";
+        if (reply.MsParam_PI != null) {
+            for (MsParam_PI param : reply.MsParam_PI) {
+                if (param.inOutStruct instanceof STR_PI str) {
+                    if (wanted.contains(param.label)) {
+                        values.put(param.label, str.myStr == null ? "" : str.myStr);
+                    }
+                } else if (param.inOutStruct instanceof ExecCmdOut_PI cmdOut && cmdOut.BinBytesBuf_PI != null) {
+                    // Buffer 0 is stdout, buffer 1 is stderr.
+                    stdout = ruleBuffer(cmdOut.BinBytesBuf_PI, 0);
+                    stderr = ruleBuffer(cmdOut.BinBytesBuf_PI, 1);
+                }
+            }
+        }
+        for (String name : wanted) {
+            if (!values.containsKey(name)) {
+                // Fail closed: do not hand back a partial map.
+                throw new IrodsException(IRODSErrorCodes.SYS_INTERNAL_ERR, "SYS_INTERNAL_ERR",
+                        "The server did not return the requested rule output " + name, List.of());
+            }
+        }
+        Map<String, String> ordered = new LinkedHashMap<>();
+        for (String name : wanted) {
+            ordered.put(name, values.get(name));
+        }
+        return new RuleResult(ordered, stdout, stderr);
+    }
+
+    /** A stdout/stderr buffer as text. irods4j already decoded it from base64 as UTF-8; the server pads with NULs. */
+    private static String ruleBuffer(List<BinBytesBuf_PI> buffers, int index) {
+        if (index >= buffers.size() || buffers.get(index) == null || buffers.get(index).buf == null) {
+            return "";
+        }
+        String text = buffers.get(index).buf;
+        int end = text.length();
+        while (end > 0 && text.charAt(end - 1) == '\0') {
+            end--;
+        }
+        return text.substring(0, end);
+    }
+
+    private static void requireRuleVariable(String name) {
+        if (name == null || !RULE_VARIABLE.matcher(name).matches()) {
+            throw new IllegalArgumentException(
+                    "Rule variable names must look like *name (letters, digits, underscore), got: " + name);
+        }
     }
 
     // ---- Escape hatch, state, lifecycle ---------------------------------------------------------
