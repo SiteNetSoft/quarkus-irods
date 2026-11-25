@@ -473,9 +473,7 @@ public final class IrodsClient implements AutoCloseable {
     private Uni<Void> modAvu(String action, IrodsEntity target, Avu avu) {
         return call(() -> {
             requireTarget(target);
-            if (avu == null) {
-                throw new IllegalArgumentException("avu must not be null");
-            }
+            requireValid(avu);
             ModAVUMetadataInp_PI input = new ModAVUMetadataInp_PI();
             input.arg0 = action;
             input.arg1 = target.modAvuFlag();
@@ -505,6 +503,7 @@ public final class IrodsClient implements AutoCloseable {
             }
             List<Map<String, Object>> operations = new ArrayList<>();
             for (AvuOperation op : ops) {
+                requireValid(op.avu());
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("operation", op.op().wire());
                 m.put("attribute", op.avu().attribute());
@@ -538,7 +537,7 @@ public final class IrodsClient implements AutoCloseable {
                         // The catalog query is an outer join: an entity without metadata still
                         // returns one row with an empty (or null) attribute. That is no AVU.
                         .filter(row -> row.get(0) != null && !row.get(0).isEmpty())
-                        .map(row -> new Avu(row.get(0), row.get(1), row.get(2) == null ? "" : row.get(2)))
+                        .map(row -> new Avu(row.get(0), row.get(1) == null ? "" : row.get(1), row.get(2) == null ? "" : row.get(2)))
                         // A data object is joined with its replicas, so each AVU comes once per
                         // replica; rows are sorted, so the copies are neighbours.
                         .filter(avu -> !avu.equals(previous.getAndSet(avu)))
@@ -590,6 +589,19 @@ public final class IrodsClient implements AutoCloseable {
                         "CAT_NO_ROWS_FOUND", "No such " + target.atomicType() + ": " + target.name(), List.of())));
     }
 
+    /** Write-side check: attribute and value must not be blank (the unit may be null). */
+    private static void requireValid(Avu avu) {
+        if (avu == null) {
+            throw new IllegalArgumentException("avu must not be null");
+        }
+        if (avu.attribute() == null || avu.attribute().isBlank()) {
+            throw new IllegalArgumentException("AVU attribute must not be null or blank");
+        }
+        if (avu.value() == null || avu.value().isBlank()) {
+            throw new IllegalArgumentException("AVU value must not be null or blank");
+        }
+    }
+
     private static void requireTarget(IrodsEntity target) {
         if (target == null) {
             throw new IllegalArgumentException("target must not be null");
@@ -615,8 +627,9 @@ public final class IrodsClient implements AutoCloseable {
 
     /**
      * Sets the permission of a user or group on a collection or data object (rcModAccessControl,
-     * like {@code ichmod}); {@link Permission#NULL} removes it. {@code zone} may be null for the
-     * user's own zone, or the user may be given as {@code name#zone}. {@code recursive} applies
+     * like {@code ichmod}); {@link Permission#NULL} removes it. {@code zone} may be null: then
+     * the zone in {@code user} ({@code name#zone}) is used, or else the client's configured zone
+     * ({@code options().zone()}). Giving both a zone and a {@code #} in the user is refused. {@code recursive} applies
      * to everything below a collection as well.
      */
     public Uni<Void> setPermission(String path, String user, String zone, Permission p, boolean recursive) {
@@ -628,10 +641,14 @@ public final class IrodsClient implements AutoCloseable {
             if (p == null) {
                 throw new IllegalArgumentException("permission must not be null");
             }
-            String name = user;
-            String userZone = zone == null ? "" : zone;
             int hash = user.indexOf('#');
-            if (zone == null && hash > 0) {
+            if (zone != null && hash >= 0) {
+                throw new IllegalArgumentException("give the zone either as the zone argument or as name#zone, not both");
+            }
+            String name = user;
+            // No zone given: the client's own zone.
+            String userZone = zone == null ? options.zone() : zone;
+            if (hash > 0) {
                 name = user.substring(0, hash);
                 userZone = user.substring(hash + 1);
             }

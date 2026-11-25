@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import org.irods.irods4j.low_level.protocol.packing_instructions.GeneralAdminInp_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.ModAVUMetadataInp_PI;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -150,13 +151,52 @@ class IrodsClientMetadataAclTest {
     }
 
     @Test
-    void avuValidation() {
-        assertThatThrownBy(() -> new Avu(" ", "v", null)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new Avu("a", "", null)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new Avu(null, "v", null)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new Avu("a", null, null)).isInstanceOf(IllegalArgumentException.class);
+    void avuValidationOnWritesOnly() {
+        IrodsEntity obj = new IrodsEntity.DataObject(file);
+        for (Avu bad : new Avu[] { new Avu(" ", "v", null), new Avu("a", "", null), new Avu(null, "v", null),
+                new Avu("a", null, null), null }) {
+            assertThatThrownBy(() -> client.addMetadata(obj, bad).await().atMost(TIMEOUT))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> client.setMetadata(obj, bad).await().atMost(TIMEOUT))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> client.atomicMetadata(obj, List.of(new AvuOperation(Op.ADD, new Avu("a", " ", null))))
+                .await().atMost(TIMEOUT)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> client.addMetadata(null, new Avu("a", "v", null)).await().atMost(TIMEOUT))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    /** An AVU written by another tool, with a blank value, must read back, not break the stream. */
+    @Test
+    void metadataReadsAvuWithBlankValueWrittenByRawRequest() {
+        IrodsEntity obj = new IrodsEntity.DataObject(file);
+        ModAVUMetadataInp_PI in = new ModAVUMetadataInp_PI();
+        in.arg0 = "add";
+        in.arg1 = "-d";
+        in.arg2 = file;
+        in.arg3 = "emptyval";
+        in.arg4 = "   ";
+        in.arg5 = "";
+        in.KeyValPair_PI = new org.sitenetsoft.quarkus.irods.client.internal.Kvp().build();
+        client.withConnection(conn -> conn.request(706, in, Buffer.buffer())).await().atMost(TIMEOUT);
+        client.addMetadata(obj, new Avu("zlast", "v", null)).await().atMost(TIMEOUT);
+
+        assertThat(avus(obj)).containsExactly(new Avu("emptyval", "   ", ""), new Avu("zlast", "v", ""));
+    }
+
+    @Test
+    void specialCharactersRoundTripThroughPlainAndAtomicPaths() {
+        String odd = "a\"b\\c'\u00e9";
+        IrodsEntity obj = new IrodsEntity.DataObject(file);
+        client.addMetadata(obj, new Avu(odd + "1", odd, odd)).await().atMost(TIMEOUT);
+        client.atomicMetadata(obj, List.of(new AvuOperation(Op.ADD, new Avu(odd + "2", odd, odd))))
+                .await().atMost(TIMEOUT);
+        assertThat(avus(obj)).containsExactly(new Avu(odd + "1", odd, odd), new Avu(odd + "2", odd, odd));
+
+        client.removeMetadata(obj, new Avu(odd + "1", odd, odd)).await().atMost(TIMEOUT);
+        client.atomicMetadata(obj, List.of(new AvuOperation(Op.REMOVE, new Avu(odd + "2", odd, odd))))
+                .await().atMost(TIMEOUT);
+        assertThat(avus(obj)).isEmpty();
     }
 
     @Test
@@ -249,6 +289,17 @@ class IrodsClientMetadataAclTest {
         assertThat(accessOf(file, alice).get(0)).containsIgnoringCase("read");
 
         client.setPermission(file, alice, null, Permission.NULL, false).await().atMost(TIMEOUT);
+        assertThat(accessOf(file, alice)).isEmpty();
+    }
+
+    @Test
+    void setPermissionWithZoneInUserNameAndConflictRefused() {
+        alice = newUser("alice");
+        client.setPermission(file, alice + "#tempZone", null, Permission.READ, false).await().atMost(TIMEOUT);
+        assertThat(accessOf(file, alice)).hasSize(1);
+        assertThatThrownBy(() -> client.setPermission(file, alice + "#tempZone", "tempZone", Permission.NULL, false)
+                .await().atMost(TIMEOUT)).isInstanceOf(IllegalArgumentException.class);
+        client.setPermission(file, alice, "tempZone", Permission.NULL, false).await().atMost(TIMEOUT);
         assertThat(accessOf(file, alice)).isEmpty();
     }
 
