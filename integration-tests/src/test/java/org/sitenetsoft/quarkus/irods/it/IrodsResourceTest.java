@@ -108,8 +108,8 @@ public class IrodsResourceTest {
         given().queryParam("path", dir + "/acl.txt").queryParam("user", "public").queryParam("perm", "read")
                 .post("/irods/acl").then().statusCode(204);
         // The grant is visible in the catalog.
-        given().queryParam("q", "SELECT DATA_ACCESS_NAME, USER_NAME WHERE COLL_NAME = '" + dir
-                + "' AND DATA_NAME = 'acl.txt' AND USER_NAME = 'public'")
+        given().queryParam("q", "SELECT DATA_ACCESS_PERM_NAME WHERE COLL_NAME = '" + dir
+                + "' AND DATA_NAME = 'acl.txt' AND DATA_ACCESS_USER_NAME = 'public'")
                 .get("/irods/query").then().statusCode(200).body("rows[0][0]", containsString("read"));
     }
 
