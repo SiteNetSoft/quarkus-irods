@@ -6,6 +6,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.time.Duration;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.sitenetsoft.quarkus.irods.client.pool.PoolOptions;
 
 class IrodsClientOptionsTest {
@@ -70,5 +72,23 @@ class IrodsClientOptionsTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("chunkSize");
         assertThatThrownBy(() -> b.chunkSize(32 * 1024 * 1024 + 1).build())
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("chunkSize");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "host", "negotiation", "authScheme", "encryptionAlgorithm", "connectTimeout", "pool" })
+    void requiredFieldsMustNotBeNull(String field) {
+        var b = IrodsClientOptions.builder().zone("z").username("alice");
+        switch (field) {
+            case "host" -> b.host(null);
+            case "negotiation" -> b.negotiation(null);
+            case "authScheme" -> b.authScheme(null);
+            case "encryptionAlgorithm" -> b.encryptionAlgorithm(null);
+            case "connectTimeout" -> b.connectTimeout(null);
+            case "pool" -> b.pool(null);
+            default -> throw new AssertionError(field);
+        }
+
+        assertThatThrownBy(b::build).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(field + " must not be null");
     }
 }

@@ -30,4 +30,11 @@ class NegotiationTest {
         // Fail closed: a policy we do not understand never yields a connection.
         assertThat(Negotiation.result(client, "CS_NEG_SOMETHING_NEW")).isEqualTo("cs_neg_result_kw=CS_NEG_FAILURE;");
     }
+
+    @ParameterizedTest
+    @CsvSource({ "CS_NEG_REQUIRE", "CS_NEG_DONT_CARE", "CS_NEG_REFUSE" })
+    void nullClientPolicyFails(String server) {
+        // Fail closed: a missing client policy must never mean "plain TCP allowed".
+        assertThat(Negotiation.result(null, server)).isEqualTo("cs_neg_result_kw=CS_NEG_FAILURE;");
+    }
 }

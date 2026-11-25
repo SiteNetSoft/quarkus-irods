@@ -219,11 +219,23 @@ public record IrodsClientOptions(
             return this;
         }
 
-        /** @throws IllegalArgumentException naming the field if {@code zone} is blank or {@code chunkSize} out of range */
+        /**
+         * @throws IllegalArgumentException naming the field if {@code zone} is blank, {@code chunkSize}
+         *         is out of range, or host, negotiation, authScheme, encryptionAlgorithm,
+         *         connectTimeout or pool is null
+         */
         public IrodsClientOptions build() {
             if (zone == null || zone.isBlank()) {
                 throw new IllegalArgumentException("zone must not be blank");
             }
+            // Fail closed: a null here (e.g. from config mapping) must not silently mean "default"
+            // or, for negotiation, "plain TCP allowed".
+            requireNonNull(host, "host");
+            requireNonNull(negotiation, "negotiation");
+            requireNonNull(authScheme, "authScheme");
+            requireNonNull(encryptionAlgorithm, "encryptionAlgorithm");
+            requireNonNull(connectTimeout, "connectTimeout");
+            requireNonNull(pool, "pool");
             if (chunkSize < MIN_CHUNK_SIZE || chunkSize > MAX_CHUNK_SIZE) {
                 throw new IllegalArgumentException("chunkSize must be between " + MIN_CHUNK_SIZE + " and "
                         + MAX_CHUNK_SIZE + " bytes, was " + chunkSize);
@@ -235,6 +247,12 @@ public record IrodsClientOptions(
                     trustOptions, keyCertOptions, verifyHostname,
                     encryptionAlgorithm, encryptionKeySize, encryptionSaltSize, encryptionHashRounds,
                     appName, tcpNoDelay, connectTimeout, pool, chunkSize, parallelStreams, defaultResource);
+        }
+
+        private static void requireNonNull(Object value, String field) {
+            if (value == null) {
+                throw new IllegalArgumentException(field + " must not be null");
+            }
         }
     }
 }

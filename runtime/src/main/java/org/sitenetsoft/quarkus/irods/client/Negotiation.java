@@ -21,10 +21,10 @@ public enum Negotiation {
     /**
      * The negotiation result for this client policy and the server's policy string. TLS is
      * chosen whenever one side requires it and the other does not refuse it, or both don't care.
-     * A server policy we do not recognise fails (fail closed).
+     * A missing client policy or a server policy we do not recognise fails (fail closed).
      */
     public static String result(Negotiation client, String serverPolicy) {
-        if (serverPolicy == null) {
+        if (client == null || serverPolicy == null) {
             return FAILURE;
         }
         switch (serverPolicy) {
