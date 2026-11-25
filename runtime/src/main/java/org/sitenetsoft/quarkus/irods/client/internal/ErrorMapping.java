@@ -49,7 +49,8 @@ public final class ErrorMapping {
 
     /**
      * Codes that, when the server reports them in a reply, mean the two sides disagree about the
-     * message framing (the SYS_HEADER_* family), so the connection must be dropped. Any other
+     * message framing (the SYS_HEADER_* family) or the server failed to read the message body we sent
+     * (SYS_READ_MSG_BODY_*, so the stream is likely desynced), so the connection must be dropped. Any other
      * status in a well-formed reply, SYS_SOCK_* included, proves the socket works: a rule can
      * choose any code with fail(N), so such a code says nothing about the connection. Socket,
      * codec and timeout failures detected locally are not decided here; IrodsConnection breaks
@@ -58,7 +59,10 @@ public final class ErrorMapping {
     private static final Set<Integer> FATAL_IN_REPLY = Set.of(
             IRODSErrorCodes.SYS_HEADER_READ_LEN_ERR,     // -4000
             IRODSErrorCodes.SYS_HEADER_WRITE_LEN_ERR,    // -5000
-            IRODSErrorCodes.SYS_HEADER_TYPE_LEN_ERR);    // -6000
+            IRODSErrorCodes.SYS_HEADER_TYPE_LEN_ERR,     // -6000
+            // The server could not read our message body: the two sides may disagree on where the next message starts.
+            IRODSErrorCodes.SYS_READ_MSG_BODY_INPUT_ERR, // -11000
+            IRODSErrorCodes.SYS_READ_MSG_BODY_LEN_ERR);  // -91000
 
     private ErrorMapping() {
     }
