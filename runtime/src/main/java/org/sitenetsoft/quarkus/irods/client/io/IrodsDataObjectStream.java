@@ -61,6 +61,8 @@ public final class IrodsDataObjectStream {
     private final String replicaToken;
     /** Set by the first close; afterwards every call fails. */
     private final AtomicBoolean closed = new AtomicBoolean();
+    /** Set when a close has had its reply (or failed), just before the connection is released. */
+    private volatile boolean closeFinished;
 
     private IrodsDataObjectStream(IrodsConnection conn, Runnable release, ObjectMapper json, int fd,
             int replicaNumber, String replicaToken) {
@@ -252,7 +254,10 @@ public final class IrodsDataObjectStream {
             Uni<T> work = conn.request(ApiNumbers.REPLICA_CLOSE, input, Buffer.buffer())
                     .onFailure().invoke(conn::markBroken)
                     .flatMap(reply -> next.apply(conn))
-                    .onTermination().invoke(release);
+                    .onTermination().invoke(() -> {
+                        closeFinished = true;
+                        release.run();
+                    });
             // Subscribed here, not by the caller, so a cancellation cannot stop it half-way.
             return Uni.createFrom().emitter(emitter -> work.subscribe().with(emitter::complete, emitter::fail));
         });
@@ -276,6 +281,20 @@ public final class IrodsDataObjectStream {
         }
         conn.markBroken();
         release.run();
+    }
+
+    /** True once a {@link #close} has ended (reply or failure). An abandoned stream never gets there. */
+    boolean closeFinished() {
+        return closeFinished;
+    }
+
+    /**
+     * Drops the connection without changing the stream's state. For a borrowed connection whose
+     * close is still in flight when its lender gives up: the connection must not go back to the
+     * pool with that request pending (the pool evicts it instead).
+     */
+    void dropConnection() {
+        conn.markBroken();
     }
 
     /** True once {@link #close} or {@link #abandon} was called (whether or not it has finished). */

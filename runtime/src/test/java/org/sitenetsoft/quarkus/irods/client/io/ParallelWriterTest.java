@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +58,10 @@ class ParallelWriterTest {
     /** The fake fails the n-th REPLICA_OPEN (1-based) when set; 0 = never. */
     private volatile int failOpenNumber;
     private final AtomicInteger opens = new AtomicInteger();
+    private final AtomicInteger connects = new AtomicInteger();
+    /** When set, the fake keeps the first REPLICA_CLOSE reply (never sent) and completes closeHeld. */
+    private volatile boolean holdFirstClose;
+    private final CompletableFuture<Void> closeHeld = new CompletableFuture<>();
 
     @BeforeAll
     static void startVertx() {
@@ -72,7 +77,10 @@ class ParallelWriterTest {
     void start() {
         server = FakeIrodsServer.start(vertx).onFrame(this::answer);
         pool = new IrodsPool(vertx, PoolOptions.defaults(),
-                () -> Uni.createFrom().item(server::connectRaw).runSubscriptionOn(connectThread),
+                () -> Uni.createFrom().item(() -> {
+                    connects.incrementAndGet();
+                    return server.connectRaw();
+                }).runSubscriptionOn(connectThread),
                 conn -> Uni.createFrom().voidItem());
     }
 
@@ -103,6 +111,12 @@ class ParallelWriterTest {
                 yield List.of(server.reply(0, out));
             }
             case ApiNumbers.DATA_OBJ_WRITE -> List.of(server.reply(frame.bytes().length(), null));
+            case ApiNumbers.REPLICA_CLOSE -> {
+                if (holdFirstClose && closeHeld.complete(null)) {
+                    yield List.of(); // this close stays in flight
+                }
+                yield List.of(server.reply(0, null));
+            }
             default -> List.of(server.reply(0, null)); // REPLICA_CLOSE and anything else
         };
     }
@@ -214,6 +228,40 @@ class ParallelWriterTest {
         Thread.sleep(200);
         assertThat(requests(ApiNumbers.REPLICA_CLOSE)).isEmpty();
         assertThat(pool.stats().idle()).isEqualTo(1);
+    }
+
+    /**
+     * A secondary finished its range and its close is still in flight when another range fails.
+     * Its connection must not go back to the pool with that close pending: it is dropped
+     * (evicted) like the others, so the next call opens a fresh connection.
+     */
+    @Test
+    void aCloseStillInFlightAtAbortDropsItsConnection() throws Exception {
+        holdFirstClose = true;
+        IllegalStateException boom = new IllegalStateException("boom");
+        Function<Range, Multi<Buffer>> source = range -> {
+            if (range.offset() == 0) {
+                return Multi.createFrom().nothing(); // the primary's range never ends
+            }
+            if (range.offset() == 100) {
+                // Fails only once the other secondary's close is on the wire and held.
+                return Uni.createFrom().completionStage(closeHeld)
+                        .onItem().transformToMulti(ignored -> Multi.createFrom().<Buffer>failure(boom));
+            }
+            return zeros(range); // offset 200: finishes and sends its close
+        };
+
+        assertThatThrownBy(() -> write(301, source, 3).await().atMost(Duration.ofSeconds(10))).isSameAs(boom);
+
+        awaitNoActiveConnection();
+        Thread.sleep(200);
+        assertThat(requests(ApiNumbers.REPLICA_CLOSE)).hasSize(1);
+        assertThat(pool.stats().idle()).isZero();
+        // The next call cannot get the held connection back: it connects anew and gets its own reply.
+        int status = pool.withConnection(conn -> conn.request(ApiNumbers.OBJ_STAT, null, Buffer.buffer()))
+                .await().atMost(Duration.ofSeconds(5)).intInfo();
+        assertThat(status).isZero();
+        assertThat(connects).hasValue(4);
     }
 
     private static List<String> keywords(DataObjInp_PI input) {

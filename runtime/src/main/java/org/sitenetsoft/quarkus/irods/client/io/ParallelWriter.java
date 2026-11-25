@@ -303,8 +303,11 @@ public final class ParallelWriter {
          * Abandons every stream not closed yet (drops its connection without a close, so the
          * replica is not marked good and the agents unlock it as stale), then fails with
          * {@code failure}. A stream still writing is dropped at once; its connection is never used
-         * again, so the late reply harms nothing. Secondaries that already closed keep their
-         * connections. {@code withConnections} evicts the dropped connections on release.
+         * again, so the late reply harms nothing. A secondary whose close is still in flight has
+         * its connection dropped too: otherwise {@code withConnections} would give that connection
+         * back to the pool with the close pending (and a failing close would later break it under
+         * another caller). Secondaries whose close has finished keep their connections.
+         * {@code withConnections} evicts the dropped connections on release.
          */
         private Uni<WriteResult> abort(Throwable failure) {
             List<IrodsDataObjectStream> toAbandon;
@@ -312,7 +315,11 @@ public final class ParallelWriter {
                 toAbandon = new ArrayList<>(opened);
             }
             for (IrodsDataObjectStream stream : toAbandon) {
-                stream.abandon(); // does nothing if already closed
+                stream.abandon(); // not closed yet: drop without a close; otherwise does nothing
+                if (!stream.closeFinished()) {
+                    // Abandoned just now, or a secondary close still in flight: drop it (again).
+                    stream.dropConnection();
+                }
             }
             return Uni.createFrom().failure(failure);
         }

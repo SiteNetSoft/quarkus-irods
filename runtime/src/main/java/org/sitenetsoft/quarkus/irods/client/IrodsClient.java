@@ -303,7 +303,8 @@ public final class IrodsClient implements AutoCloseable {
      * only when the previous write is done. An empty {@code data} creates (or empties) the object.
      * On failure or cancellation the write's connection is dropped without closing the replica;
      * the server then marks the replica stale and unlocks it, so the object is not good but can
-     * be overwritten or removed.
+     * be overwritten or removed. The server unlocks the stale replica asynchronously, so an
+     * immediate retry may briefly see HIERARCHY_ERROR.
      */
     public Uni<WriteResult> write(String logicalPath, Multi<Buffer> data, WriteOptions opts) {
         return call(() -> {
@@ -318,6 +319,15 @@ public final class IrodsClient implements AutoCloseable {
                     logicalPath, mode, keywords.build(), null);
             return DataObjectWriter.write(opening, logicalPath, data, options.chunkSize(), opts.computeChecksum());
         });
+    }
+
+    /**
+     * {@link #writeParallel(String, long, Function, int, WriteOptions)} with the configured default
+     * stream count ({@link IrodsClientOptions#parallelStreams()}), checked against the same cap.
+     */
+    public Uni<WriteResult> writeParallel(String logicalPath, long size, Function<Range, Multi<Buffer>> source,
+            WriteOptions opts) {
+        return writeParallel(logicalPath, size, source, options.parallelStreams(), opts);
     }
 
     /**
@@ -336,7 +346,8 @@ public final class IrodsClient implements AutoCloseable {
      * <p>
      * If any range fails, the whole write fails with that error; every open stream's connection
      * is dropped without a close, so the server marks the replica stale (not good) and unlocks
-     * it, and all connections are released.
+     * it, and all connections are released. The server unlocks the stale replica asynchronously,
+     * so an immediate retry may briefly see HIERARCHY_ERROR.
      * See {@link ParallelWriter} for the protocol.
      */
     public Uni<WriteResult> writeParallel(String logicalPath, long size, Function<Range, Multi<Buffer>> source,

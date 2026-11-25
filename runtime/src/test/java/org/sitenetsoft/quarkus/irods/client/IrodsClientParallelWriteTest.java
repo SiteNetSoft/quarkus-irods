@@ -226,6 +226,25 @@ class IrodsClientParallelWriteTest {
     }
 
     @Test
+    void defaultStreamCountComesFromOptions() {
+        byte[] data = randomBytes(MIB + 1);
+        List<Range> asked = new ArrayList<>();
+        Function<Range, Multi<Buffer>> recording = range -> {
+            synchronized (asked) {
+                asked.add(range);
+            }
+            return slice(data, range);
+        };
+        String path = base + "/default.bin";
+
+        client.writeParallel(path, data.length, recording, WriteOptions.defaults()).await().atMost(TIMEOUT);
+
+        assertThat(asked).hasSize(client.options().parallelStreams()).hasSize(4);
+        assertThat(readAll(path)).isEqualTo(data);
+        awaitNoActiveConnection();
+    }
+
+    @Test
     void fewerStreamsWhenRangesWouldBeEmpty() {
         byte[] data = { 1, 2, 3 };
         List<Range> asked = new ArrayList<>();
@@ -286,6 +305,11 @@ class IrodsClientParallelWriteTest {
 
             // maxSize 4 leaves one connection for other work, so at most 3 streams.
             assertThatThrownBy(() -> small.writeParallel(path, 100, never, 4, WriteOptions.defaults())
+                    .await().atMost(TIMEOUT))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("parallelStreams");
+            // The configured default (4) is checked against the same cap.
+            assertThatThrownBy(() -> small.writeParallel(path, 100, never, WriteOptions.defaults())
                     .await().atMost(TIMEOUT))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("parallelStreams");
