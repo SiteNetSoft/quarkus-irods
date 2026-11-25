@@ -33,13 +33,16 @@ import io.vertx.core.buffer.Buffer;
  * upstream for several items ahead of the writes.)
  * <p>
  * <b>Outcomes.</b> All written: close with update_size and update_status (and compute_checksum if
- * asked), then, on the same connection, read the checksum. Upstream or write failure: close with
- * all false and fail with the original error (a close failure is added as suppressed).
- * A short write (the server took fewer bytes than sent) is a failure too. Cancellation: the same
- * close, in the background; it waits for an in-flight write's reply because the connection sends
- * requests strictly one after another. The replica is owned by a {@link ReplicaSlot}, so it is
- * closed whenever the cancellation comes, also during the open. An empty upstream still
- * opens (creating or truncating the object) and closes with update_size.
+ * asked), then, on the same connection, read the checksum. Upstream or write failure: the
+ * replica is {@link IrodsDataObjectStream#abandon abandoned}, not closed: the connection is
+ * dropped, and the server agent finalizes the replica as stale and unlocks it, so the object can
+ * be overwritten or removed by the same user (ruling R10; a close without update_status would
+ * leave it locked). Then the write fails with the original error. A short write (the server took
+ * fewer bytes than sent) is a failure too. Cancellation: the same, also while a write is in
+ * flight (the dropped connection is never used again, so its late reply harms nothing). The
+ * replica is owned by a {@link ReplicaSlot}, so it is given up whenever the cancellation comes,
+ * also during the open. An empty upstream still opens (creating or truncating the object) and
+ * closes with update_size.
  */
 public final class DataObjectWriter {
 
@@ -54,8 +57,8 @@ public final class DataObjectWriter {
             int chunkSize, boolean computeChecksum) {
         return Uni.createFrom().deferred(() -> {
             // The slot owns the stream from the moment it is open, so a cancellation that comes
-            // before flatMap has passed the stream on still finds it and closes it.
-            ReplicaSlot slot = new ReplicaSlot(opening);
+            // before flatMap has passed the stream on still finds it and gives it up.
+            ReplicaSlot slot = new ReplicaSlot(opening, true);
             return slot.stream()
                     .flatMap(stream -> writeChunks(stream, data, chunkSize)
                             .flatMap(bytesWritten -> stream.closeThen(true, true, computeChecksum,
@@ -82,18 +85,13 @@ public final class DataObjectWriter {
     }
 
     /**
-     * After a failure: close without updating size or status, so the catalog keeps no
-     * half-written size, and report the original failure (a close failure is added to it). If the
-     * replica is already closed (the failing step was the final close itself, which also released
-     * the connection) or never opened, there is nothing to close.
+     * After a failure: abandon the replica (drop the connection, see
+     * {@link IrodsDataObjectStream#abandon}) and report the original failure. If the replica is
+     * already closed (the failing step was the final close itself, which also dropped or released
+     * the connection) or never opened, there is nothing to do.
      */
     private static Uni<WriteResult> abort(ReplicaSlot slot, Throwable failure) {
-        return slot.abort().onItemOrFailure().transformToUni((ignored, closeFailure) -> {
-            if (closeFailure != null) {
-                failure.addSuppressed(closeFailure);
-            }
-            return Uni.createFrom().failure(failure);
-        });
+        return slot.abort().onItemOrFailure().transformToUni((ignored, unexpected) -> Uni.createFrom().failure(failure));
     }
 
     /** The checksum the catalog now holds for the object (rcObjStat). */

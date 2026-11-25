@@ -183,38 +183,37 @@ class ParallelWriterTest {
     }
 
     @Test
-    void aRangeFailureClosesEveryStreamWithoutUpdates() throws Exception {
+    void aRangeFailureAbandonsEveryStream() throws Exception {
         IllegalStateException boom = new IllegalStateException("boom");
+        // The other ranges never finish, so no secondary gets to its own close.
         Function<Range, Multi<Buffer>> failing = range -> range.offset() == 100
                 ? Multi.createFrom().failure(boom)
-                : zeros(range);
+                : Multi.createFrom().nothing();
 
         assertThatThrownBy(() -> write(301, failing, 3).await().atMost(Duration.ofSeconds(10))).isSameAs(boom);
 
-        // Every opened stream, the primary included, is closed once, and never with updates.
-        List<IrodsFrame> closes = requests(ApiNumbers.REPLICA_CLOSE);
-        assertThat(closes).hasSize(3);
-        for (IrodsFrame close : closes) {
-            assertThat(closedWithoutUpdates(closeJson(close))).isTrue();
-        }
+        // Ruling R10: no stream is closed (a close without update_status would leave the replica
+        // locked); all three connections are dropped and evicted instead.
         awaitNoActiveConnection();
+        Thread.sleep(200);
+        assertThat(requests(ApiNumbers.REPLICA_CLOSE)).isEmpty();
+        assertThat(pool.stats().idle()).isZero();
     }
 
     @Test
-    void aSecondaryOpenFailureClosesTheOthersWithoutWriting() throws Exception {
+    void aSecondaryOpenFailureAbandonsTheOthersWithoutWriting() throws Exception {
         failOpenNumber = 2;
 
         assertThatThrownBy(() -> write(301, ParallelWriterTest::zeros, 3).await().atMost(Duration.ofSeconds(10)))
                 .isInstanceOf(IrodsException.class);
 
         assertThat(requests(ApiNumbers.DATA_OBJ_WRITE)).isEmpty();
-        // Primary and the secondary that did open are both closed without updates.
-        List<IrodsFrame> closes = requests(ApiNumbers.REPLICA_CLOSE);
-        assertThat(closes).hasSize(2);
-        for (IrodsFrame close : closes) {
-            assertThat(closedWithoutUpdates(closeJson(close))).isTrue();
-        }
+        // The primary and the secondary that did open are dropped (evicted) without a close; the
+        // connection whose open failed holds no replica and goes back to the pool.
         awaitNoActiveConnection();
+        Thread.sleep(200);
+        assertThat(requests(ApiNumbers.REPLICA_CLOSE)).isEmpty();
+        assertThat(pool.stats().idle()).isEqualTo(1);
     }
 
     private static List<String> keywords(DataObjInp_PI input) {

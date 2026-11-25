@@ -58,15 +58,18 @@ import io.vertx.core.buffer.Buffer;
  * <p>
  * <b>Failure.</b> If anything fails (an open, a source, a write, a secondary close), the other
  * ranges are stopped (their sources cancelled), every stream still open, the primary included, is
- * closed with all false, so the replica is never marked good, and the write fails with the first
- * error. Close failures are added to it as suppressed.
+ * {@link IrodsDataObjectStream#abandon abandoned}: its connection is dropped without a close, and
+ * the write fails with the first error. The server agents then finalize the replica as stale and
+ * unlock it, so the same user can overwrite or remove the object (ruling R10); a close with
+ * update_status=false would leave it locked. The primary is never closed with update_status on
+ * failure, so the replica is never marked good.
  * <p>
  * <b>Connections.</b> All connections are taken at once with {@link IrodsPool#withConnections}
  * (all or nothing, so two parallel writes on a small pool cannot deadlock) and given back when
  * the whole write has ended. That Uni is never cancelled once the write has started, because
  * releasing a connection while one of its replica opens is still running would leave that
  * replica open. Cancelling the returned Uni instead stops the ranges like a failure does; the
- * streams are closed and the connections released in the background.
+ * streams are abandoned and the connections evicted in the background.
  */
 public final class ParallelWriter {
 
@@ -297,30 +300,21 @@ public final class ParallelWriter {
         }
 
         /**
-         * Closes every stream not closed yet with all false (so the replica is not marked good),
-         * waits for those closes, then fails with {@code failure}. Streams still writing get their
-         * close after the write's reply: a connection sends requests one after another.
+         * Abandons every stream not closed yet (drops its connection without a close, so the
+         * replica is not marked good and the agents unlock it as stale), then fails with
+         * {@code failure}. A stream still writing is dropped at once; its connection is never used
+         * again, so the late reply harms nothing. Secondaries that already closed keep their
+         * connections. {@code withConnections} evicts the dropped connections on release.
          */
         private Uni<WriteResult> abort(Throwable failure) {
-            List<IrodsDataObjectStream> toClose = new ArrayList<>();
+            List<IrodsDataObjectStream> toAbandon;
             synchronized (this) {
-                for (IrodsDataObjectStream stream : opened) {
-                    if (!stream.isClosed()) {
-                        toClose.add(stream);
-                    }
-                }
+                toAbandon = new ArrayList<>(opened);
             }
-            if (toClose.isEmpty()) {
-                return Uni.createFrom().failure(failure);
+            for (IrodsDataObjectStream stream : toAbandon) {
+                stream.abandon(); // does nothing if already closed
             }
-            List<Uni<Void>> closes = new ArrayList<>();
-            for (IrodsDataObjectStream stream : toClose) {
-                closes.add(stream.close(false, false, false)
-                        .onFailure().invoke(failure::addSuppressed)
-                        .onFailure().recoverWithNull());
-            }
-            return Uni.join().all(closes).andFailFast()
-                    .onItemOrFailure().transformToUni((ignored, unexpected) -> Uni.createFrom().failure(failure));
+            return Uni.createFrom().failure(failure);
         }
 
         private synchronized void remember(IrodsDataObjectStream stream) {

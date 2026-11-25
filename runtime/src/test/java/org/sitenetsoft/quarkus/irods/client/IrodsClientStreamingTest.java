@@ -114,6 +114,74 @@ class IrodsClientStreamingTest {
         return MessageDigest.getInstance("SHA-256").digest(data);
     }
 
+    /** DATA_REPL_STATUS of every replica of {@code base/name}, as GenQuery2 JSON rows. */
+    private String replicaStatus(String name) {
+        String query = "SELECT DATA_REPL_STATUS WHERE COLL_NAME = '" + base + "' AND DATA_NAME = '" + name + "'";
+        return client.withConnection(conn -> {
+            Genquery2Input_PI input = new Genquery2Input_PI();
+            input.query_string = query;
+            return conn.request(ApiNumbers.GENQUERY2, input, Buffer.buffer())
+                    .map(reply -> reply.body(STR_PI.class).myStr);
+        }).await().atMost(TIMEOUT);
+    }
+
+    /**
+     * Ruling R10: after an aborted write the object is not good, and the same user can overwrite
+     * it with a normal write and remove it. The write's connection was dropped without a close;
+     * the server agent finalizes the replica as stale ("0") and unlocks it when it sees the socket
+     * close, a moment after the write failed, so the status is polled while it is still
+     * intermediate ("2").
+     */
+    private void assertRecoverable(String name) throws Exception {
+        String path = base + "/" + name;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        String status = replicaStatus(name);
+        while (status.contains("\"2\"") && System.nanoTime() < deadline) {
+            Thread.sleep(50);
+            status = replicaStatus(name);
+        }
+        assertThat(status).isEqualTo("[[\"0\"]]");
+
+        byte[] again = randomBytes(3 * MIB);
+        write(path, again, WriteOptions.defaults());
+        assertThat(readAll(path, ReadOptions.defaults())).isEqualTo(again);
+        assertThat(replicaStatus(name)).isEqualTo("[[\"1\"]]");
+        client.remove(path, new RemoveOptions(true, false)).await().atMost(TIMEOUT);
+        assertThat(client.exists(path).await().atMost(TIMEOUT)).isFalse();
+    }
+
+    @Test
+    void failedWriteLeavesAnObjectTheUserCanOverwriteAndRemove() throws Exception {
+        String path = base + "/failed.bin";
+        IllegalStateException boom = new IllegalStateException("upstream broke");
+        Multi<Buffer> failing = Multi.createBy().concatenating().streams(inPieces(randomBytes(5 * MIB)),
+                Multi.createFrom().failure(boom));
+
+        assertThatThrownBy(() -> client.write(path, failing, WriteOptions.defaults()).await().atMost(TIMEOUT))
+                .isSameAs(boom);
+
+        awaitNoActiveConnection();
+        assertRecoverable("failed.bin");
+    }
+
+    @Test
+    void cancelledWriteLeavesAnObjectTheUserCanOverwriteAndRemove() throws Exception {
+        String path = base + "/cancelled.bin";
+        CompletableFuture<Void> sent = new CompletableFuture<>();
+        // 5 MiB (one 4 MiB chunk goes out), then the upstream goes quiet.
+        Multi<Buffer> stalling = Multi.createBy().concatenating().streams(inPieces(randomBytes(5 * MIB)),
+                Multi.createFrom().<Buffer>nothing().onSubscription().invoke(() -> sent.complete(null)));
+
+        var running = client.write(path, stalling, WriteOptions.defaults()).subscribe().with(r -> {
+        }, t -> {
+        });
+        sent.get(30, TimeUnit.SECONDS);
+        running.cancel();
+
+        awaitNoActiveConnection();
+        assertRecoverable("cancelled.bin");
+    }
+
     @Test
     void writeThenReadRoundTrip10MiB() throws Exception {
         String path = base + "/big.bin";

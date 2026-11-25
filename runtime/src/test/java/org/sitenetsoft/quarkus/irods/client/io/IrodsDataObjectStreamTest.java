@@ -106,8 +106,11 @@ class IrodsDataObjectStreamTest {
     }
 
     private Uni<IrodsDataObjectStream> open(Executor deliverOn) {
-        return IrodsDataObjectStream.open(pool.acquire(), codec.json(), PATH, OpenMode.WRITE_TRUNCATE,
-                new Kvp().build(), deliverOn);
+        return open(OpenMode.WRITE_TRUNCATE, deliverOn);
+    }
+
+    private Uni<IrodsDataObjectStream> open(OpenMode mode, Executor deliverOn) {
+        return IrodsDataObjectStream.open(pool.acquire(), codec.json(), PATH, mode, new Kvp().build(), deliverOn);
     }
 
     private long count(int api) {
@@ -134,6 +137,19 @@ class IrodsDataObjectStreamTest {
         assertThat(pool.stats().active()).isZero();
     }
 
+    /**
+     * A write replica that nobody took is abandoned (ruling R10): no REPLICA_CLOSE, the
+     * connection is dropped and evicted (the server agent unlocks the replica as stale).
+     */
+    private void assertAbandonedAndEvicted() throws InterruptedException {
+        assertThat(server.awaitClientClosed()).isTrue();
+        awaitTrue(() -> pool.stats().active() == 0, "the release");
+        Thread.sleep(200);
+        assertThat(count(ApiNumbers.REPLICA_CLOSE)).isZero();
+        assertThat(pool.stats().active()).isZero();
+        assertThat(pool.stats().idle()).isZero();
+    }
+
     private void cancelWhileOpenReplyIsHeld(Uni<?> uni) throws Exception {
         holdOpenReply = true;
         Cancellable subscription = uni.subscribe().with(item -> {
@@ -142,16 +158,22 @@ class IrodsDataObjectStreamTest {
         awaitTrue(() -> heldReply.get() != null, "the open to be held");
         subscription.cancel();
         server.push(heldReply.get());
+    }
+
+    @Test
+    void cancelDuringOpenAbandonsAWriteReplicaOnceItArrives() throws Exception {
+        cancelWhileOpenReplyIsHeld(open(null));
+        assertAbandonedAndEvicted();
+    }
+
+    @Test
+    void cancelDuringOpenClosesAReadReplicaOnceItArrives() throws Exception {
+        cancelWhileOpenReplyIsHeld(open(OpenMode.READ, null));
         assertClosedOnceAndReleased();
     }
 
     @Test
-    void cancelDuringOpenClosesTheReplicaOnceItArrives() throws Exception {
-        cancelWhileOpenReplyIsHeld(open(null));
-    }
-
-    @Test
-    void cancelDuringTheHopToTheCallerClosesTheReplica() throws Exception {
+    void cancelDuringTheHopToTheCallerAbandonsTheWriteReplica() throws Exception {
         // A caller context that is busy: deliveries wait in this queue until the test runs them.
         ConcurrentLinkedQueue<Runnable> callerQueue = new ConcurrentLinkedQueue<>();
         AtomicReference<Object> received = new AtomicReference<>();
@@ -162,7 +184,7 @@ class IrodsDataObjectStreamTest {
         callerQueue.poll().run();
 
         assertThat(received.get()).isNull();
-        assertClosedOnceAndReleased();
+        assertAbandonedAndEvicted();
     }
 
     @Test
@@ -184,14 +206,17 @@ class IrodsDataObjectStreamTest {
     }
 
     @Test
-    void writerCancelledDuringOpenClosesTheReplica() throws Exception {
+    void writerCancelledDuringOpenAbandonsTheReplica() throws Exception {
         cancelWhileOpenReplyIsHeld(DataObjectWriter.write(open(null), PATH,
                 Multi.createFrom().item(Buffer.buffer("x")), 64 * 1024, false));
+        assertAbandonedAndEvicted();
     }
 
     @Test
     void readerCancelledDuringOpenClosesTheReplica() throws Exception {
-        cancelWhileOpenReplyIsHeld(DataObjectReader.read(open(null), 0, -1, 64 * 1024).collect().asList());
+        cancelWhileOpenReplyIsHeld(DataObjectReader.read(open(OpenMode.READ, null), 0, -1, 64 * 1024)
+                .collect().asList());
+        assertClosedOnceAndReleased();
     }
 
     @Test

@@ -301,7 +301,9 @@ public final class IrodsClient implements AutoCloseable {
      * content ({@code opts.append} writes after its end instead). Buffers are gathered into
      * chunks of {@code chunkSize} bytes, one write request each; the next Buffer is requested
      * only when the previous write is done. An empty {@code data} creates (or empties) the object.
-     * On failure or cancellation the replica is closed without updating its size.
+     * On failure or cancellation the write's connection is dropped without closing the replica;
+     * the server then marks the replica stale and unlocks it, so the object is not good but can
+     * be overwritten or removed.
      */
     public Uni<WriteResult> write(String logicalPath, Multi<Buffer> data, WriteOptions opts) {
         return call(() -> {
@@ -332,8 +334,9 @@ public final class IrodsClient implements AutoCloseable {
      * (one connection stays free for other work), otherwise the Uni fails with
      * {@link IllegalArgumentException} before any I/O. {@code opts.append} is not supported.
      * <p>
-     * If any range fails, the whole write fails with that error, every stream is closed without
-     * updating the catalog (the replica is not marked good) and all connections are released.
+     * If any range fails, the whole write fails with that error; every open stream's connection
+     * is dropped without a close, so the server marks the replica stale (not good) and unlocks
+     * it, and all connections are released.
      * See {@link ParallelWriter} for the protocol.
      */
     public Uni<WriteResult> writeParallel(String logicalPath, long size, Function<Range, Multi<Buffer>> source,

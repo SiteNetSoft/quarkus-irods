@@ -40,7 +40,7 @@ public final class DataObjectReader {
     public static Multi<Buffer> read(Uni<IrodsDataObjectStream> opening, long offset, long length, int chunkSize) {
         // A read changes nothing, so every outcome closes without updating anything (abort).
         return Multi.createFrom()
-                .resource(() -> new ReplicaSlot(opening), slot -> slot.stream().toMulti()
+                .resource(() -> new ReplicaSlot(opening, false), slot -> slot.stream().toMulti()
                         .onItem().transformToMultiAndConcatenate(stream -> chunks(stream, offset, length, chunkSize)))
                 .withFinalizer(
                         ReplicaSlot::abort, // completed

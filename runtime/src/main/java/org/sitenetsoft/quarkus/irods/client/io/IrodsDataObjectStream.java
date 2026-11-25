@@ -78,8 +78,9 @@ public final class IrodsDataObjectStream {
      * <p>
      * The open is never abandoned half-way, and the opened stream is never lost: if the
      * subscriber cancels, the acquire and open still run to their end, and a replica that did get
-     * opened but did not reach the subscriber is closed (without updating anything) and its
-     * connection released. See {@link HandOff}.
+     * opened but did not reach the subscriber is given up: a read is closed (without updating
+     * anything) and its connection released; a write is {@link #abandon abandoned}, so the replica
+     * is not left locked. See {@link HandOff}.
      *
      * @param deliverOn where to deliver the stream or the failure (the caller's context), or null
      *            for the connection's event loop
@@ -88,10 +89,15 @@ public final class IrodsDataObjectStream {
             OpenMode mode, KeyValPair_PI keywords, Executor deliverOn) {
         Uni<IrodsDataObjectStream> work = acquire
                 .flatMap(pooled -> openOn(pooled.connection(), pooled::release, json, logicalPath, mode, keywords));
-        return HandOff.handOff(work, deliverOn, stream -> stream.close(false, false, false).subscribe().with(
-                ignored -> {
+        return HandOff.handOff(work, deliverOn, stream -> {
+            if (mode == OpenMode.READ) {
+                stream.close(false, false, false).subscribe().with(ignored -> {
                 }, ignored -> {
-                }));
+                });
+            } else {
+                stream.abandon();
+            }
+        });
     }
 
     /**
@@ -252,7 +258,27 @@ public final class IrodsDataObjectStream {
         });
     }
 
-    /** True once {@link #close} was called (whether or not it has finished). */
+    /**
+     * Gives up a write without closing the replica (ruling R10): the connection is dropped
+     * ({@code markBroken} closes the socket at once and fails anything pending) and released, so
+     * the pool evicts it. The server agent then exits, and its cleanup finalizes the replica it
+     * had open as stale and unlocks it, so the same user can overwrite or remove the object. A
+     * rcReplicaClose with update_status=false would instead leave the replica intermediate and
+     * locked (status 2) until an admin fixes it.
+     * <p>
+     * Dropping while a request is still in flight is safe: the connection is never used again, so
+     * its late reply cannot reach another request, and the agent sees the closed socket.
+     * Does nothing if the stream is already closed or being closed.
+     */
+    void abandon() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        conn.markBroken();
+        release.run();
+    }
+
+    /** True once {@link #close} or {@link #abandon} was called (whether or not it has finished). */
     boolean isClosed() {
         return closed.get();
     }

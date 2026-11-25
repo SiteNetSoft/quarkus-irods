@@ -55,11 +55,9 @@ class DataObjectWriterTest {
     private IrodsPool pool;
     private final AtomicInteger connects = new AtomicInteger();
 
-    /** When set, the fake keeps the write reply in heldReply instead of sending it. */
+    /** When set, the fake keeps the write reply in heldReply (never sent) instead of sending it. */
     private volatile boolean holdWriteReply;
     private final AtomicReference<Buffer> heldReply = new AtomicReference<>();
-    private volatile boolean heldReplySent;
-    private volatile boolean closeCameAfterHeldReply;
     /** The fake reports this many bytes fewer than each write carried. */
     private volatile int shortBy;
 
@@ -111,10 +109,7 @@ class DataObjectWriterTest {
                 }
                 yield List.of(reply);
             }
-            case ApiNumbers.REPLICA_CLOSE -> {
-                closeCameAfterHeldReply = heldReplySent;
-                yield List.of(server.reply(0, null));
-            }
+            case ApiNumbers.REPLICA_CLOSE -> List.of(server.reply(0, null));
             case ApiNumbers.OBJ_STAT -> List.of(server.reply(77, null)); // a reply recognisable as its own
             default -> List.of(server.reply(0, null));
         };
@@ -178,8 +173,25 @@ class DataObjectWriterTest {
         awaitNoActiveConnection();
     }
 
+    /**
+     * Ruling R10: an aborted write sends no REPLICA_CLOSE; it drops its connection (the server
+     * agent then finalizes the replica as stale and unlocks it). The pool evicts the connection,
+     * and the next call gets a fresh one that answers its own request.
+     */
+    private void assertDroppedWithoutClose() throws Exception {
+        assertThat(server.awaitClientClosed()).isTrue();
+        awaitNoActiveConnection();
+        assertThat(pool.stats().idle()).isZero();
+        assertThat(requests(ApiNumbers.REPLICA_CLOSE)).isEmpty();
+        int status = pool.withConnection(conn -> conn.request(ApiNumbers.OBJ_STAT, null, Buffer.buffer()))
+                .await().atMost(Duration.ofSeconds(5)).intInfo();
+        assertThat(status).isEqualTo(77);
+        assertThat(connects).hasValue(2);
+        assertThat(requests(ApiNumbers.REPLICA_CLOSE)).isEmpty();
+    }
+
     @Test
-    void upstreamFailureClosesWithoutUpdatingSize() throws Exception {
+    void upstreamFailureDropsTheConnectionWithoutClose() throws Exception {
         RuntimeException boom = new RuntimeException("upstream broke");
         Multi<Buffer> data = Multi.createBy().concatenating().streams(
                 Multi.createFrom().item(Buffer.buffer(new byte[64 * KIB])),
@@ -190,10 +202,7 @@ class DataObjectWriterTest {
                 .cause().isSameAs(boom);
 
         assertThat(requests(ApiNumbers.DATA_OBJ_WRITE)).hasSize(1);
-        JsonNode close = closeJson();
-        assertThat(close.get("update_size").asBoolean()).isFalse();
-        assertThat(close.get("update_status").asBoolean()).isFalse();
-        awaitNoActiveConnection();
+        assertDroppedWithoutClose();
     }
 
     @Test
@@ -226,7 +235,7 @@ class DataObjectWriterTest {
     }
 
     @Test
-    void cancellationClosesWithoutUpdatingSizeAndReleases() throws Exception {
+    void cancellationDropsTheConnectionWithoutClose() throws Exception {
         // One chunk, then the upstream goes quiet forever.
         Multi<Buffer> data = Multi.createBy().concatenating().streams(
                 Multi.createFrom().item(Buffer.buffer(new byte[64 * KIB])),
@@ -241,14 +250,7 @@ class DataObjectWriterTest {
 
         subscription.cancel();
 
-        deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-        while (requests(ApiNumbers.REPLICA_CLOSE).isEmpty() && System.nanoTime() < deadline) {
-            Thread.sleep(10);
-        }
-        JsonNode close = closeJson();
-        assertThat(close.get("update_size").asBoolean()).isFalse();
-        assertThat(close.get("update_status").asBoolean()).isFalse();
-        awaitNoActiveConnection();
+        assertDroppedWithoutClose();
     }
 
     private void awaitTrue(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
@@ -261,8 +263,14 @@ class DataObjectWriterTest {
         }
     }
 
+    /**
+     * Cancelling while a write's reply is still owed drops the connection at once. That is safe:
+     * the dropped connection is never used again, so the owed reply cannot reach another
+     * request (the next call gets a fresh connection and its own reply), and the server agent
+     * sees the closed socket and finalizes the replica itself.
+     */
     @Test
-    void cancelDuringAnInFlightWriteClosesAfterItsReply() throws Exception {
+    void cancelDuringAnInFlightWriteDropsTheConnection() throws Exception {
         holdWriteReply = true;
         Multi<Buffer> data = Multi.createBy().concatenating().streams(
                 Multi.createFrom().item(Buffer.buffer(new byte[64 * KIB])),
@@ -273,31 +281,13 @@ class DataObjectWriterTest {
         awaitTrue(() -> heldReply.get() != null, "the write to be held");
 
         subscription.cancel();
-        Thread.sleep(300);
-        // The close must not overtake the reply the server still owes.
-        assertThat(requests(ApiNumbers.REPLICA_CLOSE)).isEmpty();
 
-        heldReplySent = true;
-        server.push(heldReply.get());
-        awaitTrue(() -> !requests(ApiNumbers.REPLICA_CLOSE).isEmpty(), "the close");
-
-        assertThat(closeCameAfterHeldReply).isTrue();
-        JsonNode close = closeJson();
-        assertThat(close.get("update_size").asBoolean()).isFalse();
-        assertThat(close.get("update_status").asBoolean()).isFalse();
-        assertThat(close.get("compute_checksum").asBoolean()).isFalse();
-        awaitNoActiveConnection();
-
-        // The connection goes back to the pool and the next request gets its own reply (77).
-        assertThat(pool.stats().idle()).isEqualTo(1);
-        int status = pool.withConnection(conn -> conn.request(ApiNumbers.OBJ_STAT, null, Buffer.buffer()))
-                .await().atMost(Duration.ofSeconds(5)).intInfo();
-        assertThat(status).isEqualTo(77);
-        assertThat(connects).hasValue(1);
+        // Dropped without waiting for the owed reply, and without a close.
+        assertDroppedWithoutClose();
     }
 
     @Test
-    void shortWriteFailsAndClosesWithoutUpdates() throws Exception {
+    void shortWriteFailsAndDropsTheConnection() throws Exception {
         shortBy = 1;
         Multi<Buffer> data = Multi.createFrom().item(Buffer.buffer(new byte[1000]));
 
@@ -306,11 +296,7 @@ class DataObjectWriterTest {
                 .hasMessageContaining("999 of 1000")
                 .satisfies(e -> assertThat(((IrodsException) e).codeName()).isEqualTo("SYS_COPY_LEN_ERR"));
 
-        JsonNode close = closeJson();
-        assertThat(close.get("update_size").asBoolean()).isFalse();
-        assertThat(close.get("update_status").asBoolean()).isFalse();
-        assertThat(close.get("compute_checksum").asBoolean()).isFalse();
-        awaitNoActiveConnection();
+        assertDroppedWithoutClose();
     }
 
     @Test

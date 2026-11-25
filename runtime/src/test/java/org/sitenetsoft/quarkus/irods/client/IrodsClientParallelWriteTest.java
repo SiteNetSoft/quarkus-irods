@@ -139,33 +139,45 @@ class IrodsClientParallelWriteTest {
         assertThat(client.poolStats().active()).isZero();
     }
 
-    /**
-     * A collection for objects of failed writes, which is never removed. A failed write closes
-     * every stream with update_size, update_status and compute_checksum false (as ruled), which
-     * leaves the replica intermediate and locked on the server (status 2): it can be neither
-     * overwritten (HIERARCHY_ERROR) nor removed (LOCKED_DATA_OBJECT_ACCESS) without an admin. The
-     * container is thrown away after the run, so these objects do no harm.
-     */
-    private static String failedBase() {
-        String failed = "/tempZone/home/rods/failed-" + UUID.randomUUID();
-        client.createCollection(failed, true).await().atMost(TIMEOUT);
-        return failed;
-    }
-
     /** DATA_REPL_STATUS of every replica of {@code base/name}, as GenQuery2 JSON rows. */
     private String replicaStatus(String name) {
-        return replicaStatus(base, name);
-    }
-
-    private static String replicaStatus(String collection, String name) {
-        String query = "SELECT DATA_REPL_STATUS WHERE COLL_NAME = '" + collection + "' AND DATA_NAME = '" + name
-                + "'";
+        String query = "SELECT DATA_REPL_STATUS WHERE COLL_NAME = '" + base + "' AND DATA_NAME = '" + name + "'";
         return client.withConnection(conn -> {
             Genquery2Input_PI input = new Genquery2Input_PI();
             input.query_string = query;
             return conn.request(ApiNumbers.GENQUERY2, input, Buffer.buffer())
                     .map(reply -> reply.body(STR_PI.class).myStr);
         }).await().atMost(TIMEOUT);
+    }
+
+    /**
+     * Ruling R10: after an aborted write the object is not good, and the same user can overwrite
+     * it with a normal write and remove it. The streams' connections were dropped without a close;
+     * each server agent finalizes the replica as stale ("0") and unlocks it when it sees its
+     * socket close, a moment after the write failed, so the status is polled while it is still
+     * intermediate ("2").
+     */
+    private void assertRecoverable(String name) {
+        String path = base + "/" + name;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        String status = replicaStatus(name);
+        while (status.contains("\"2\"") && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+            status = replicaStatus(name);
+        }
+        assertThat(status).isEqualTo("[[\"0\"]]");
+
+        byte[] again = randomBytes(3 * MIB);
+        client.write(path, slice(again, new Range(0, again.length)), WriteOptions.defaults()).await().atMost(TIMEOUT);
+        assertThat(readAll(path)).isEqualTo(again);
+        assertThat(replicaStatus(name)).isEqualTo("[[\"1\"]]");
+        client.remove(path, new RemoveOptions(true, false)).await().atMost(TIMEOUT);
+        assertThat(client.exists(path).await().atMost(TIMEOUT)).isFalse();
     }
 
     @Test
@@ -303,28 +315,26 @@ class IrodsClientParallelWriteTest {
                         Multi.createFrom().item(Buffer.buffer(new byte[1000])),
                         Multi.createFrom().failure(boom))
                 : slice(data, range);
-        String failed = failedBase();
-        String path = failed + "/failing.bin";
+        String path = base + "/failing.bin";
 
         assertThatThrownBy(() -> client.writeParallel(path, data.length, failing, 4, WriteOptions.defaults())
                 .await().atMost(TIMEOUT)).isSameAs(boom);
 
         awaitNoActiveConnection();
-        // Never marked good: every stream, the primary included, closed without update_status.
-        assertThat(replicaStatus(failed, "failing.bin")).doesNotContain("\"1\"");
+        // Never marked good (no stream closed with update_status), and not left locked.
+        assertRecoverable("failing.bin");
     }
 
     @Test
     void rangeSourceWithWrongLengthFailsClosed() {
         byte[] data = randomBytes(MIB);
         long half = data.length / 2;
-        String failed = failedBase();
 
         // One byte short in the first range.
         Function<Range, Multi<Buffer>> tooFew = range -> range.offset() == 0
                 ? slice(data, new Range(0, range.length() - 1))
                 : slice(data, range);
-        assertThatThrownBy(() -> client.writeParallel(failed + "/few.bin", data.length, tooFew, 2,
+        assertThatThrownBy(() -> client.writeParallel(base + "/few.bin", data.length, tooFew, 2,
                 WriteOptions.defaults())
                 .await().atMost(TIMEOUT))
                 .isInstanceOf(IrodsException.class)
@@ -336,20 +346,19 @@ class IrodsClientParallelWriteTest {
                 ? Multi.createBy().concatenating().streams(slice(data, range),
                         Multi.createFrom().item(Buffer.buffer(new byte[1])))
                 : slice(data, range);
-        assertThatThrownBy(() -> client.writeParallel(failed + "/many.bin", data.length, tooMany, 2,
+        assertThatThrownBy(() -> client.writeParallel(base + "/many.bin", data.length, tooMany, 2,
                 WriteOptions.defaults())
                 .await().atMost(TIMEOUT))
                 .isInstanceOf(IrodsException.class)
                 .hasMessageContaining("range");
         awaitNoActiveConnection();
-        assertThat(replicaStatus(failed, "few.bin")).doesNotContain("\"1\"");
-        assertThat(replicaStatus(failed, "many.bin")).doesNotContain("\"1\"");
+        assertRecoverable("few.bin");
+        assertRecoverable("many.bin");
     }
 
     @Test
-    void cancelMidWriteClosesAllStreamsAndReleases() throws Exception {
-        String failed = failedBase();
-        String path = failed + "/cancelled.bin";
+    void cancelMidWriteAbandonsAllStreamsAndReleases() throws Exception {
+        String path = base + "/cancelled.bin";
         // Every range sends one buffer, then waits forever, so the write is mid-way when cancelled.
         CountDownLatch sent = new CountDownLatch(3);
         Function<Range, Multi<Buffer>> stalling = range -> Multi.createBy().concatenating().streams(
@@ -364,9 +373,9 @@ class IrodsClientParallelWriteTest {
         assertThat(sent.await(30, TimeUnit.SECONDS)).isTrue();
         running.cancel();
 
-        // The streams are closed and the connections released in the background.
+        // The streams are abandoned and the connections evicted in the background.
         awaitNoActiveConnection();
-        assertThat(replicaStatus(failed, "cancelled.bin")).doesNotContain("\"1\"");
+        assertRecoverable("cancelled.bin");
     }
 
     @Test
