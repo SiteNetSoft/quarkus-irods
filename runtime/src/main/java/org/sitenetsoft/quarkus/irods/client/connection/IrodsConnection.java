@@ -282,7 +282,7 @@ public final class IrodsConnection {
         Pending answered = inFlight;
         inFlight = null;
         int status = frame.header().intInfo;
-        boolean fatal = status < 0 && ErrorMapping.isConnectionFatal(status);
+        boolean fatal = status < 0 && ErrorMapping.isFatalInReply(status);
         if (fatal) {
             broken = true; // set before completing, so the caller already sees isUsable() == false
         }

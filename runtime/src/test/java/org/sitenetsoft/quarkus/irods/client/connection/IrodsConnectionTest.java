@@ -229,12 +229,24 @@ class IrodsConnectionTest {
     }
 
     @Test
-    void connectionFatalReplyMarksBroken() {
-        server.onFrame(f -> List.of(server.reply(-4000, null)));
+    void headerErrorReplyMarksBroken() {
+        server.onFrame(f -> List.of(server.reply(-4000, null))); // SYS_HEADER_READ_LEN_ERR
         conn = server.connectRaw();
 
         assertThat(failureOf(request(1))).isInstanceOf(IrodsConnectionException.class);
         assertThat(conn.isUsable()).isFalse();
+    }
+
+    @Test
+    void socketCodeInsideAReplyLeavesConnectionUsable() {
+        // A rule's fail(-1000) arrives as an ordinary reply with that status.
+        server.onFrame(f -> List.of(server.reply(-1000, null)));
+        conn = server.connectRaw();
+
+        assertThat(failureOf(request(1))).isInstanceOf(IrodsException.class)
+                .isNotInstanceOf(IrodsConnectionException.class);
+        assertThat(conn.isUsable()).isTrue();
+        assertThat(failureOf(request(2))).isInstanceOf(IrodsException.class); // still answered
     }
 
     @Test

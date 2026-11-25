@@ -816,13 +816,15 @@ public final class IrodsClient implements AutoCloseable {
      * <b>Security:</b> {@code ruleText} is executed as code, with the privileges of the
      * authenticated user, and is not sanitised. Never build it from untrusted input. Pass data
      * through {@code inputs} instead: values travel as separate string parameters and are never
-     * part of the rule text.
+     * part of the rule text. The text is wrapped as {@code @external rule { <ruleText> }}, so an
+     * unbalanced closing brace in it ends the rule body early, and a trailing {@code #}
+     * comment swallows the wrapper's closing brace.
      * <p>
      * {@code inputs} maps rule variable names to values; {@code outputs} lists the variables to
      * read back after the rule ran. Every name must be {@code *name} (a star, then letters,
      * digits or underscore), otherwise {@link IllegalArgumentException}. Either may be null for
      * none. A requested output the server does not return fails with {@link IrodsException}
-     * (no partial result); an output returned but not requested is ignored. A failing rule
+     * (no partial result); only string (STR_PI) outputs are supported; an output returned but not requested is ignored. A failing rule
      * (for example {@code fail(-1000)}) fails with an {@link IrodsException} carrying the
      * server's negative code.
      */

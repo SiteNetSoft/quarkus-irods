@@ -71,11 +71,19 @@ class IrodsClientRuleTest {
 
     @Test
     void failingRuleIsIrodsException() {
+        // Make sure one connection is pooled, so that "idle unchanged" below means "not evicted".
+        run("*o = 'x';", Map.of(), List.of("*o"));
+        var before = client.poolStats();
+        assertThat(before.idle()).isPositive();
         assertThatThrownBy(() -> run("fail(-1000);", Map.of(), List.of()))
                 .isInstanceOfSatisfying(IrodsException.class, e -> {
                     // Pinned on 5.1.0 and 4.3.5: the server returns the rule's own code unwrapped.
                     assertThat(e.code()).isEqualTo(-1000);
+                    // -1000 is SYS_SOCK_OPEN_ERR, but a code chosen by a rule says nothing about the socket.
+                    assertThat(e).isNotInstanceOf(IrodsConnectionException.class);
                 });
+        // The healthy connection was returned to the pool, not evicted.
+        assertThat(client.poolStats().idle()).isEqualTo(before.idle());
     }
 
     @Test

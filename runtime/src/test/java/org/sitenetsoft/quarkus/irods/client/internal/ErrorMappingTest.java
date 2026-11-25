@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import org.junit.jupiter.api.Test;
 import org.sitenetsoft.quarkus.irods.client.IrodsAuthenticationException;
+import org.sitenetsoft.quarkus.irods.client.IrodsConnectionException;
 import org.sitenetsoft.quarkus.irods.client.IrodsException;
 import org.sitenetsoft.quarkus.irods.client.IrodsNotFoundException;
 import org.sitenetsoft.quarkus.irods.client.IrodsPermissionException;
@@ -55,10 +56,16 @@ class ErrorMappingTest {
     }
 
     @Test
-    void connectionFatalCodes() {
-        assertThat(ErrorMapping.isConnectionFatal(-4000)).isTrue();
-        assertThat(ErrorMapping.isConnectionFatal(-116000)).isTrue();
-        assertThat(ErrorMapping.isConnectionFatal(-11000)).isTrue();
-        assertThat(ErrorMapping.isConnectionFatal(-808000)).isFalse();
+    void onlyHeaderCodesAreFatalInReply() {
+        assertThat(ErrorMapping.isFatalInReply(-4000)).isTrue();
+        assertThat(ErrorMapping.isFatalInReply(-5000)).isTrue();
+        assertThat(ErrorMapping.isFatalInReply(-6000)).isTrue();
+        assertThat(ErrorMapping.toException(-4000, null)).isInstanceOf(IrodsConnectionException.class);
+        // Codes a rule can choose with fail(N), or that other server failures report: not fatal.
+        for (int code : new int[] { -1000, -116000, -161000, -11000, -808000 }) {
+            assertThat(ErrorMapping.isFatalInReply(code)).as("code %d", code).isFalse();
+            assertThat(ErrorMapping.toException(code, null)).as("code %d", code)
+                    .isNotInstanceOf(IrodsConnectionException.class);
+        }
     }
 }

@@ -48,26 +48,17 @@ public final class ErrorMapping {
             IRODSErrorCodes.PAM_AUTH_PASSWORD_FAILED);  // -993000
 
     /**
-     * Codes after which the byte stream can no longer be trusted, so the connection must be
-     * dropped: every SYS_SOCK_* and SYS_HEADER_* code in IRODSErrorCodes, plus the two
-     * message-body read errors (the server could not read what we sent, so the two sides may
-     * disagree about where the next message starts).
+     * Codes that, when the server reports them in a reply, mean the two sides disagree about the
+     * message framing (the SYS_HEADER_* family), so the connection must be dropped. Any other
+     * status in a well-formed reply, SYS_SOCK_* included, proves the socket works: a rule can
+     * choose any code with fail(N), so such a code says nothing about the connection. Socket,
+     * codec and timeout failures detected locally are not decided here; IrodsConnection breaks
+     * the connection and builds the IrodsConnectionException itself.
      */
-    private static final Set<Integer> CONNECTION_FATAL = Set.of(
-            IRODSErrorCodes.SYS_SOCK_OPEN_ERR,           // -1000
-            IRODSErrorCodes.SYS_SOCK_LISTEN_ERR,         // -1100
-            IRODSErrorCodes.SYS_SOCK_BIND_ERR,           // -2000
-            IRODSErrorCodes.SYS_SOCK_ACCEPT_ERR,         // -3000
+    private static final Set<Integer> FATAL_IN_REPLY = Set.of(
             IRODSErrorCodes.SYS_HEADER_READ_LEN_ERR,     // -4000
             IRODSErrorCodes.SYS_HEADER_WRITE_LEN_ERR,    // -5000
-            IRODSErrorCodes.SYS_HEADER_TYPE_LEN_ERR,     // -6000
-            IRODSErrorCodes.SYS_READ_MSG_BODY_INPUT_ERR, // -11000
-            IRODSErrorCodes.SYS_READ_MSG_BODY_LEN_ERR,   // -91000
-            IRODSErrorCodes.SYS_SOCK_READ_TIMEDOUT,      // -115000
-            IRODSErrorCodes.SYS_SOCK_READ_ERR,           // -116000
-            IRODSErrorCodes.SYS_SOCK_SELECT_ERR,         // -155000
-            IRODSErrorCodes.SYS_SOCK_WRITE_ERR,          // -161000
-            IRODSErrorCodes.SYS_SOCK_CONNECT_ERR);       // -162000
+            IRODSErrorCodes.SYS_HEADER_TYPE_LEN_ERR);    // -6000
 
     private ErrorMapping() {
     }
@@ -89,9 +80,9 @@ public final class ErrorMapping {
         return name == null ? "UNKNOWN" : name;
     }
 
-    /** True if, after this error, the connection must not be used again. */
-    public static boolean isConnectionFatal(int code) {
-        return CONNECTION_FATAL.contains(code) || CONNECTION_FATAL.contains(baseCode(code));
+    /** True if this status, arriving in a server reply, means the connection must not be used again. */
+    public static boolean isFatalInReply(int code) {
+        return FATAL_IN_REPLY.contains(code) || FATAL_IN_REPLY.contains(baseCode(code));
     }
 
     /**
@@ -112,7 +103,7 @@ public final class ErrorMapping {
         if (AUTHENTICATION.contains(base)) {
             return new IrodsAuthenticationException(code, name, message, messages);
         }
-        if (isConnectionFatal(code)) {
+        if (isFatalInReply(code)) {
             return new IrodsConnectionException(code, name, message, messages);
         }
         return new IrodsException(code, name, message, messages);
