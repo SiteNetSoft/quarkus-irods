@@ -8,7 +8,6 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.sitenetsoft.quarkus.irods.client.IrodsCredentials.Password;
@@ -86,16 +85,11 @@ class RealServerSmokeTest {
 
     /**
      * The irods scheme exists from iRODS 5.1. Over plain TCP the 5.1.0 server refuses it with
-     * SYS_NOT_ALLOWED (-169000). Over TLS (the TLS variant of the dev image) the refusal is gone, but
-     * the login still fails with AUTHENTICATION_ERROR (-178000) "Authentication failed for user
-     * [rods#tempZone]", and so does the server's own iinit with irods_authentication_scheme=irods
-     * (same error, same log line), while native works. So the dev image's rods account, set up with
-     * a native password, does not authenticate through the irods scheme: not a client problem. Enable
-     * the test once the image provisions an irods-scheme password.
+     * SYS_NOT_ALLOWED (-169000), so this runs against the TLS variant of the dev image. The image sets
+     * authentication/password_storage_mode to "both": with the default "legacy" the catalog keeps only
+     * the native password and every irods-scheme login fails with AUTHENTICATION_ERROR (-178000).
      */
     @Test
-    @Disabled("5.1.0 dev image: rods does not authenticate with the irods scheme even over TLS and even with"
-            + " the official iinit (AUTHENTICATION_ERROR -178000), see Task 21 report")
     @EnabledIf("irods51")
     void irodsSchemeOn51() {
         IrodsClientOptions o = IrodsServerFixture.tlsOptions().build();
