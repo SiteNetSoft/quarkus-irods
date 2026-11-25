@@ -7,6 +7,7 @@ dependencies {
     implementation enforcedPlatform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
     api 'io.quarkus:quarkus-arc'
     api 'io.quarkus:quarkus-vertx'
+    api 'io.quarkus:quarkus-tls-registry'
     api 'io.smallrye.reactive:mutiny'
 
     implementation('org.irods:irods4j:0.8.0') {
