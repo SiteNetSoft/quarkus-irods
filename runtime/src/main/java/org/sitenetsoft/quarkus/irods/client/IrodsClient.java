@@ -106,14 +106,25 @@ public final class IrodsClient implements AutoCloseable {
     private static final String RULE_EXEC_OUT = "ruleExecOut";
     private static final Pattern RULE_VARIABLE = Pattern.compile("\\*[A-Za-z0-9_]+");
 
-    private final PiCodec codec = new PiCodec();
+    private final PiCodec codec;
     private final IrodsConnector connector;
     private final IrodsPool pool;
 
     /** Info of the connection that most recently finished logging in; null before the first one. */
     private volatile ConnectionInfo serverInfo;
 
+    /**
+     * True: results go back to the caller's Vert.x context (R8). False only for the view the
+     * blocking client uses, see {@link #withoutCallerHop}.
+     */
+    private final boolean hopToCaller;
+    /** The client that owns the pool and the login info; this one, unless this is a view. */
+    private final IrodsClient origin;
+
     private IrodsClient(Vertx vertx, IrodsClientOptions options, IrodsAuthenticator authenticator) {
+        this.hopToCaller = true;
+        this.origin = this;
+        this.codec = new PiCodec();
         this.options = options;
         this.connector = new IrodsConnector(vertx, options, codec, authenticator);
         this.pool = new IrodsPool(vertx, options.pool(),
@@ -121,6 +132,26 @@ public final class IrodsClient implements AutoCloseable {
                 // A cheap catalog query proving an idle connection still works end to end.
                 conn -> GenQuery2.execute(conn, "select ZONE_NAME where ZONE_TYPE = 'local'", null)
                         .replaceWithVoid());
+    }
+
+    /** A view of {@code origin} sharing its pool and connector, with the caller hop switched off. */
+    private IrodsClient(IrodsClient origin) {
+        this.hopToCaller = false;
+        this.origin = origin;
+        this.codec = origin.codec;
+        this.options = origin.options;
+        this.connector = origin.connector;
+        this.pool = origin.pool;
+    }
+
+    /**
+     * A view of this client that delivers results wherever they complete, without hopping to the
+     * caller's Vert.x context. For {@link BlockingIrodsClient}: its caller waits on the result, and
+     * on a worker or virtual-thread context the hop would queue behind that very wait (a deadlock).
+     * Shares the pool; closing either closes the shared pool.
+     */
+    IrodsClient withoutCallerHop() {
+        return hopToCaller ? new IrodsClient(this) : this;
     }
 
     /**
@@ -289,7 +320,7 @@ public final class IrodsClient implements AutoCloseable {
      */
     public Uni<IrodsDataObjectStream> open(String logicalPath, OpenMode mode, OpenOptions opts) {
         return Uni.createFrom().deferred(() -> {
-            Context caller = Vertx.currentContext();
+            Context caller = hopToCaller ? Vertx.currentContext() : null;
             Executor deliverOn = caller == null ? null : task -> caller.runOnContext(v -> task.run());
             requirePath(logicalPath);
             Kvp keywords = new Kvp();
@@ -948,7 +979,7 @@ public final class IrodsClient implements AutoCloseable {
 
     /** Info of the connection that most recently completed login, or null if none has yet. */
     public ConnectionInfo serverInfo() {
-        return serverInfo;
+        return origin.serverInfo;
     }
 
     /** Closes the pool (idle connections are disconnected) and then the shared network client. */
@@ -978,7 +1009,7 @@ public final class IrodsClient implements AutoCloseable {
      */
     private <T> Uni<T> call(Supplier<Uni<T>> operation) {
         return Uni.createFrom().deferred(() -> {
-            Context caller = Vertx.currentContext();
+            Context caller = hopToCaller ? Vertx.currentContext() : null;
             Uni<T> uni = operation.get();
             return caller == null ? uni : uni.emitOn(task -> caller.runOnContext(v -> task.run()));
         });
@@ -993,7 +1024,7 @@ public final class IrodsClient implements AutoCloseable {
      */
     private <T> Multi<T> callMulti(Supplier<Multi<T>> operation) {
         return Multi.createFrom().deferred(() -> {
-            Context caller = Vertx.currentContext();
+            Context caller = hopToCaller ? Vertx.currentContext() : null;
             Multi<T> multi = operation.get();
             if (caller == null) {
                 return multi;

@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Random;
@@ -29,6 +30,10 @@ import org.sitenetsoft.quarkus.irods.client.testing.IrodsServerFixture;
 import org.sitenetsoft.quarkus.irods.client.testing.RealServer;
 
 import io.smallrye.mutiny.Uni;
+import io.vertx.core.AbstractVerticle;
+import io.vertx.core.DeploymentOptions;
+import io.vertx.core.Promise;
+import io.vertx.core.ThreadingModel;
 import io.vertx.core.Vertx;
 
 /** {@link BlockingIrodsClient} against a real iRODS server. The test thread is not an event loop. */
@@ -176,5 +181,67 @@ class BlockingIrodsClientTest {
         });
         assertThat(thrown.get(5, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("must not be called on a Vert.x event-loop thread");
+        // The streaming entry points refuse too, before any I/O.
+        for (Runnable call : List.<Runnable>of(
+                () -> client.read(base + "/x", ReadOptions.defaults()),
+                () -> client.list(base, ListOptions.defaults()),
+                () -> client.write(base + "/x", new ByteArrayInputStream(new byte[1]), WriteOptions.defaults()))) {
+            CompletableFuture<Throwable> t = new CompletableFuture<>();
+            vertx.runOnContext(v -> {
+                try {
+                    call.run();
+                    t.complete(null);
+                } catch (Throwable e) {
+                    t.complete(e);
+                }
+            });
+            assertThat(t.get(5, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    /** Runs {@code body} in the handler of a verticle with the given threading model, within 20 s. */
+    private void runInVerticle(ThreadingModel model, Runnable body) throws Exception {
+        CompletableFuture<Throwable> outcome = new CompletableFuture<>();
+        AbstractVerticle verticle = new AbstractVerticle() {
+            @Override
+            public void start(Promise<Void> startPromise) {
+                startPromise.complete();
+                vertx.runOnContext(v -> {
+                    try {
+                        body.run();
+                        outcome.complete(null);
+                    } catch (Throwable t) {
+                        outcome.complete(t);
+                    }
+                });
+            }
+        };
+        vertx.deployVerticle(verticle, new DeploymentOptions().setThreadingModel(model))
+                .toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        // Before the fix this timed out: the result hop queued behind the blocked handler.
+        assertThat(outcome.get(20, TimeUnit.SECONDS)).isNull();
+    }
+
+    private void statAndRead() {
+        client.write(base + "/v.bin", new ByteArrayInputStream(new byte[] { 1, 2, 3 }), WriteOptions.defaults());
+        assertThat(client.stat(base + "/v.bin").size()).isEqualTo(3);
+        try (InputStream in = client.read(base + "/v.bin", ReadOptions.defaults())) {
+            assertThat(in.readAllBytes()).containsExactly(1, 2, 3);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        try (Stream<IrodsEntry> entries = client.list(base, ListOptions.defaults())) {
+            assertThat(entries.count()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void worksFromWorkerVerticleContext() throws Exception {
+        runInVerticle(ThreadingModel.WORKER, this::statAndRead);
+    }
+
+    @Test
+    void worksFromVirtualThreadVerticleContext() throws Exception {
+        runInVerticle(ThreadingModel.VIRTUAL_THREAD, this::statAndRead);
     }
 }

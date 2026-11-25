@@ -47,8 +47,9 @@ import io.vertx.core.buffer.Buffer;
  * (waiting with {@code await().indefinitely()}; the pool's acquire timeout already bounds the
  * wait for a connection), and the streaming methods become {@link InputStream} / {@link Stream}.
  * <p>
- * Must be called from a worker thread (a Vert.x worker, a Quarkus {@code @Blocking} method, a
- * plain thread). On a Vert.x event-loop thread every method throws {@link IllegalStateException}
+ * Must be called from a thread that may block: a plain thread, a Quarkus {@code @Blocking}
+ * method, or a Vert.x worker or virtual-thread verticle (results are not re-delivered on the caller's
+ * context, so waiting there cannot deadlock). On a Vert.x event-loop thread every method throws {@link IllegalStateException}
  * before doing any I/O; use {@link IrodsClient} there.
  * <p>
  * Not mirrored: {@code withConnection} (use the async client) and {@code open} (the low-level
@@ -62,15 +63,19 @@ import io.vertx.core.buffer.Buffer;
  */
 public final class BlockingIrodsClient implements AutoCloseable {
 
+    private final IrodsClient original;
+    // Same pool, but results are not hopped back to the caller's Vert.x context: the caller is
+    // blocked waiting for them, which on a worker/virtual-thread context would be a deadlock.
     private final IrodsClient delegate;
 
     public BlockingIrodsClient(IrodsClient delegate) {
-        this.delegate = delegate;
+        this.original = delegate;
+        this.delegate = delegate.withoutCallerHop();
     }
 
     /** The async client behind this one, for the calls that are not mirrored. */
     public IrodsClient asyncClient() {
-        return delegate;
+        return original;
     }
 
     /** Refuses to block a Vert.x event-loop thread. Called first in every blocking method. */

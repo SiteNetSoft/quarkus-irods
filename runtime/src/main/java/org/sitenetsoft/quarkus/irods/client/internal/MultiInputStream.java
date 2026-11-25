@@ -111,7 +111,12 @@ public final class MultiInputStream extends InputStream {
                     }
                     return false;
                 }
-                changed.awaitUninterruptibly();
+                try {
+                    changed.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new java.io.InterruptedIOException("interrupted while waiting for data");
+                }
             }
         } finally {
             lock.unlock();
