@@ -1,0 +1,21 @@
+package org.sitenetsoft.quarkus.irods.client.internal;
+
+import org.irods.irods4j.low_level.api.IRODSKeywords;
+
+/**
+ * The iRODS keyword names (the keys of a KeyValPair_PI) this client uses, re-exported from
+ * irods4j so the rest of the code does not depend on irods4j's class for them.
+ */
+public final class Keywords {
+
+    public static final String FORCE_FLAG = IRODSKeywords.FORCE_FLAG;
+    public static final String RESC_NAME = IRODSKeywords.RESC_NAME;
+    public static final String DEST_RESC_NAME = IRODSKeywords.DEST_RESC_NAME;
+    public static final String REPL_NUM = IRODSKeywords.REPL_NUM;
+    public static final String REPLICA_TOKEN = IRODSKeywords.REPLICA_TOKEN;
+    public static final String RECURSIVE_OPR = IRODSKeywords.RECURSIVE_OPR;
+    public static final String VERIFY_CHKSUM = IRODSKeywords.VERIFY_CHKSUM;
+
+    private Keywords() {
+    }
+}

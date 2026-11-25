@@ -1,0 +1,336 @@
+package org.sitenetsoft.quarkus.irods.client;
+
+// Request layouts adapted from irods4j IRODSFilesystem.java and IRODSReplicas.java (BSD-3-Clause)
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+import org.irods.irods4j.low_level.protocol.packing_instructions.BinBytesBuf_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.CollInpNew_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjCopyInp_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjInp_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.RodsObjStat_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
+import org.sitenetsoft.quarkus.irods.client.codec.PiCodec;
+import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
+import org.sitenetsoft.quarkus.irods.client.connection.ConnectionInfo;
+import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
+import org.sitenetsoft.quarkus.irods.client.internal.Keywords;
+import org.sitenetsoft.quarkus.irods.client.internal.Kvp;
+import org.sitenetsoft.quarkus.irods.client.model.ChecksumOptions;
+import org.sitenetsoft.quarkus.irods.client.model.CopyOptions;
+import org.sitenetsoft.quarkus.irods.client.model.IrodsDataObjectStat;
+import org.sitenetsoft.quarkus.irods.client.model.IrodsObjectType;
+import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
+import org.sitenetsoft.quarkus.irods.client.model.TouchOptions;
+import org.sitenetsoft.quarkus.irods.client.pool.IrodsConnector;
+import org.sitenetsoft.quarkus.irods.client.pool.IrodsPool;
+import org.sitenetsoft.quarkus.irods.client.pool.PoolStats;
+
+import io.smallrye.mutiny.Uni;
+import io.vertx.core.Context;
+import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
+
+/**
+ * Non-blocking iRODS client. Every call takes a connection from the pool for the length of that
+ * one call, so concurrent calls use different connections.
+ * <p>
+ * <b>Threads.</b> The pool works on its own event-loop context. If a call is subscribed from a
+ * Vert.x context, its result is delivered back on that same context; if it is subscribed from a
+ * plain thread, the result arrives on whatever thread completes it.
+ * <p>
+ * <b>Paths.</b> Logical paths must be absolute ("/zone/home/..."). A null, blank or relative path
+ * fails the Uni with {@link IllegalArgumentException} before anything is sent.
+ * <p>
+ * Prefer {@link #closeAsync()} to {@link #close()}.
+ */
+public final class IrodsClient implements AutoCloseable {
+
+    // iRODS object types in RodsObjStat_PI.objType (objType_t in rodsType.h).
+    private static final int DATA_OBJ_T = 1;
+    private static final int COLL_OBJ_T = 2;
+
+    private final IrodsClientOptions options;
+    private final PiCodec codec = new PiCodec();
+    private final IrodsConnector connector;
+    private final IrodsPool pool;
+
+    /** Info of the connection that most recently finished logging in; null before the first one. */
+    private volatile ConnectionInfo serverInfo;
+
+    private IrodsClient(Vertx vertx, IrodsClientOptions options, IrodsAuthenticator authenticator) {
+        this.options = options;
+        this.connector = new IrodsConnector(vertx, options, codec, authenticator);
+        this.pool = new IrodsPool(vertx, options.pool(),
+                () -> connector.connect().invoke(conn -> serverInfo = conn.info()),
+                // Task 12 replaces this: a cheap GenQuery2 request proving an idle connection still works.
+                conn -> Uni.createFrom().voidItem());
+    }
+
+    /**
+     * Creates a client. No connection is opened until the first call. {@code authenticator} is
+     * asked for credentials whenever a pooled connection has to log in.
+     */
+    public static IrodsClient create(Vertx vertx, IrodsClientOptions options, IrodsAuthenticator authenticator) {
+        return new IrodsClient(vertx, options, authenticator);
+    }
+
+    // ---- Data objects and collections ---------------------------------------------------------
+
+    /** Stat of a data object or collection; fails with {@link IrodsNotFoundException} if there is none. */
+    public Uni<IrodsDataObjectStat> stat(String logicalPath) {
+        return call(() -> {
+            requirePath(logicalPath);
+            return pool.withConnection(conn -> statOn(conn, logicalPath));
+        });
+    }
+
+    /** True if the path exists. Only "not found" means false; any other error propagates. */
+    public Uni<Boolean> exists(String logicalPath) {
+        return typeOf(logicalPath).map(type -> true)
+                .onFailure(IrodsNotFoundException.class).recoverWithItem(false);
+    }
+
+    /** The kind of object at the path; fails with {@link IrodsNotFoundException} if there is none. */
+    public Uni<IrodsObjectType> typeOf(String logicalPath) {
+        return stat(logicalPath).map(IrodsDataObjectStat::type);
+    }
+
+    /**
+     * Unlinks a data object (rcDataObjUnlink). {@code force} skips the trash. {@code recursive} has
+     * no meaning for a data object; use {@link #removeCollection} for collections.
+     */
+    public Uni<Void> remove(String logicalPath, RemoveOptions opts) {
+        return call(() -> {
+            requirePath(logicalPath);
+            DataObjInp_PI input = new DataObjInp_PI();
+            input.objPath = logicalPath;
+            // forceFlag on an unlink means "delete for good" (no trash).
+            input.KeyValPair_PI = new Kvp().flagIf(opts.force(), Keywords.FORCE_FLAG).build();
+            return pool.withConnection(conn -> conn.request(ApiNumbers.DATA_OBJ_UNLINK, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    /** Renames or moves a data object or collection (rcDataObjRename). */
+    public Uni<Void> rename(String from, String to) {
+        return call(() -> {
+            requirePath(from);
+            requirePath(to);
+            DataObjCopyInp_PI input = twoPaths(from, new Kvp(), to, new Kvp());
+            return pool.withConnection(conn -> conn.request(ApiNumbers.DATA_OBJ_RENAME, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    /**
+     * Copies a data object on the server (rcDataObjCopy). If the destination exists and
+     * {@code overwrite} is false, the server answers OVERWRITE_WITHOUT_FORCE_FLAG.
+     */
+    public Uni<Void> copy(String from, String to, CopyOptions opts) {
+        return call(() -> {
+            requirePath(from);
+            requirePath(to);
+            // The keywords describing the new object go on the destination half of the request.
+            Kvp destination = new Kvp().flagIf(opts.overwrite(), Keywords.FORCE_FLAG);
+            if (opts.destResource() != null) {
+                destination.put(Keywords.DEST_RESC_NAME, opts.destResource());
+            }
+            DataObjCopyInp_PI input = twoPaths(from, new Kvp(), to, destination);
+            return pool.withConnection(conn -> conn.request(ApiNumbers.DATA_OBJ_COPY, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    /** Checksum of a data object (rcDataObjChksum), as the server writes it, e.g. "sha2:...". */
+    public Uni<String> checksum(String logicalPath, ChecksumOptions opts) {
+        return call(() -> {
+            requirePath(logicalPath);
+            DataObjInp_PI input = new DataObjInp_PI();
+            input.objPath = logicalPath;
+            Kvp keywords = new Kvp()
+                    .flagIf(opts.force(), Keywords.FORCE_FLAG)
+                    .flagIf(opts.verify(), Keywords.VERIFY_CHKSUM);
+            if (opts.replicaNumber() != null) {
+                keywords.put(Keywords.REPL_NUM, String.valueOf(opts.replicaNumber()));
+            }
+            input.KeyValPair_PI = keywords.build();
+            return pool.withConnection(conn -> conn.request(ApiNumbers.DATA_OBJ_CHKSUM, input, Buffer.buffer()))
+                    .map(reply -> reply.body(STR_PI.class).myStr);
+        });
+    }
+
+    /** Adds a replica on {@code resource} (rcDataObjRepl). */
+    public Uni<Void> replicate(String logicalPath, String resource) {
+        return call(() -> {
+            requirePath(logicalPath);
+            if (resource == null || resource.isBlank()) {
+                throw new IllegalArgumentException("resource must not be blank");
+            }
+            DataObjInp_PI input = new DataObjInp_PI();
+            input.objPath = logicalPath;
+            input.KeyValPair_PI = new Kvp().put(Keywords.DEST_RESC_NAME, resource).build();
+            return pool.withConnection(conn -> conn.request(ApiNumbers.DATA_OBJ_REPL, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    /**
+     * Sets the modification time (rcTouch); creates an empty data object if there is none, unless
+     * {@code noCreate}.
+     */
+    public Uni<Void> touch(String logicalPath, TouchOptions opts) {
+        return call(() -> {
+            requirePath(logicalPath);
+            // rcTouch takes a JSON document in a BinBytesBuf_PI:
+            // {"logical_path": "...", "options": {"no_create": bool, "seconds_since_epoch": n}}
+            Map<String, Object> touchOptions = new LinkedHashMap<>();
+            touchOptions.put("no_create", opts.noCreate());
+            if (opts.mtime() != null) {
+                touchOptions.put("seconds_since_epoch", opts.mtime().getEpochSecond());
+            }
+            Map<String, Object> json = new LinkedHashMap<>();
+            json.put("logical_path", logicalPath);
+            json.put("options", touchOptions);
+            BinBytesBuf_PI input = new BinBytesBuf_PI();
+            try {
+                input.buf = codec.json().writeValueAsString(json);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                throw new IllegalStateException("Cannot build the touch request", e);
+            }
+            input.buflen = input.buf.getBytes(StandardCharsets.UTF_8).length;
+            return pool.withConnection(conn -> conn.request(ApiNumbers.TOUCH, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    // ---- Collections --------------------------------------------------------------------------
+
+    /** Creates a collection (rcCollCreate); {@code recursive} also creates missing parents, like imkdir -p. */
+    public Uni<Void> createCollection(String path, boolean recursive) {
+        return call(() -> {
+            requirePath(path);
+            CollInpNew_PI input = new CollInpNew_PI();
+            input.collName = path;
+            input.KeyValPair_PI = new Kvp().flagIf(recursive, Keywords.RECURSIVE_OPR).build();
+            return pool.withConnection(conn -> conn.request(ApiNumbers.COLL_CREATE, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    /** Removes a collection (rcRmColl). Without {@code recursive} the collection must be empty. */
+    public Uni<Void> removeCollection(String path, RemoveOptions opts) {
+        return call(() -> {
+            requirePath(path);
+            CollInpNew_PI input = new CollInpNew_PI();
+            input.collName = path;
+            input.KeyValPair_PI = new Kvp()
+                    .flagIf(opts.force(), Keywords.FORCE_FLAG)
+                    .flagIf(opts.recursive(), Keywords.RECURSIVE_OPR)
+                    .build();
+            return pool.withConnection(conn -> conn.request(ApiNumbers.RM_COLL, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    // ---- Escape hatch, state, lifecycle ---------------------------------------------------------
+
+    /** Runs {@code fn} with one pooled connection, released when the returned Uni terminates. */
+    public <T> Uni<T> withConnection(Function<IrodsConnection, Uni<T>> fn) {
+        return call(() -> pool.withConnection(fn));
+    }
+
+    public IrodsClientOptions options() {
+        return options;
+    }
+
+    public PoolStats poolStats() {
+        return pool.stats();
+    }
+
+    /** Info of the connection that most recently completed login, or null if none has yet. */
+    public ConnectionInfo serverInfo() {
+        return serverInfo;
+    }
+
+    /** Closes the pool (idle connections are disconnected) and then the shared network client. */
+    public Uni<Void> closeAsync() {
+        return call(() -> pool.close().onTermination().call(connector::close));
+    }
+
+    /**
+     * Blocking close. Refuses to run on an event-loop thread, where waiting would stall the loop
+     * the close itself needs; use {@link #closeAsync()} there.
+     */
+    @Override
+    public void close() {
+        if (Context.isOnEventLoopThread()) {
+            throw new IllegalStateException("close() blocks; call closeAsync() on an event-loop thread");
+        }
+        closeAsync().await().indefinitely();
+    }
+
+    // ---- Helpers ------------------------------------------------------------------------------
+
+    /**
+     * The one place that puts results back on the caller's context. At subscription time, if the
+     * subscriber is on a Vert.x context, the result (item or failure) is re-emitted on that
+     * context; the pool itself completes on its own event loop. From a plain thread nothing changes.
+     * The supplier runs at subscription, so argument checks it throws become failures of the Uni.
+     */
+    private <T> Uni<T> call(Supplier<Uni<T>> operation) {
+        return Uni.createFrom().deferred(() -> {
+            Context caller = Vertx.currentContext();
+            Uni<T> uni = operation.get();
+            return caller == null ? uni : uni.emitOn(task -> caller.runOnContext(v -> task.run()));
+        });
+    }
+
+    private static void requirePath(String logicalPath) {
+        if (logicalPath == null || logicalPath.isBlank()) {
+            throw new IllegalArgumentException("logical path must not be null or blank");
+        }
+        if (!logicalPath.startsWith("/")) {
+            throw new IllegalArgumentException("logical path must be absolute (start with '/'): " + logicalPath);
+        }
+    }
+
+    /** The two-part request of rename and copy: source path and keywords, then destination path and keywords. */
+    private static DataObjCopyInp_PI twoPaths(String from, Kvp fromKeywords, String to, Kvp toKeywords) {
+        DataObjCopyInp_PI input = new DataObjCopyInp_PI();
+        input.DataObjInp_PI = new DataObjInp_PI[] { new DataObjInp_PI(), new DataObjInp_PI() };
+        input.DataObjInp_PI[0].objPath = from;
+        input.DataObjInp_PI[0].KeyValPair_PI = fromKeywords.build();
+        input.DataObjInp_PI[1].objPath = to;
+        input.DataObjInp_PI[1].KeyValPair_PI = toKeywords.build();
+        return input;
+    }
+
+    private Uni<IrodsDataObjectStat> statOn(IrodsConnection conn, String logicalPath) {
+        DataObjInp_PI input = new DataObjInp_PI();
+        input.objPath = logicalPath;
+        input.KeyValPair_PI = new Kvp().build();
+        return conn.request(ApiNumbers.OBJ_STAT, input, Buffer.buffer()).map(reply -> {
+            RodsObjStat_PI s = reply.body(RodsObjStat_PI.class);
+            // Times are seconds since the epoch, sent as decimal strings.
+            return new IrodsDataObjectStat(
+                    logicalPath,
+                    switch (s.objType) {
+                        case DATA_OBJ_T -> IrodsObjectType.DATA_OBJECT;
+                        case COLL_OBJ_T -> IrodsObjectType.COLLECTION;
+                        default -> IrodsObjectType.OTHER;
+                    },
+                    s.objSize,
+                    s.ownerName,
+                    s.ownerZone,
+                    Instant.ofEpochSecond(Long.parseLong(s.createTime)),
+                    Instant.ofEpochSecond(Long.parseLong(s.modifyTime)),
+                    s.chksum == null || s.chksum.isEmpty() ? null : s.chksum);
+        });
+    }
+}

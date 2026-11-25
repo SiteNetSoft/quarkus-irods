@@ -31,7 +31,11 @@ SQL
     echo "First boot: creating resource altResc"
     # A temporary server for the iadmin call; stopped again before the real one starts.
     su - irods -c '/var/lib/irods/irodsctl start'
-    su - irods -c "iadmin mkresc altResc unixfilesystem ${HOSTNAME}:/var/lib/irods/altVault"
+    # The vault must lie outside /var/lib/irods: iRODS 5 treats paths below it as protected server
+    # paths and refuses to register replicas there (SYS_INVALID_FILE_PATH, -31000).
+    mkdir -p /srv/altVault
+    chown irods:irods /srv/altVault
+    su - irods -c "iadmin mkresc altResc unixfilesystem ${HOSTNAME}:/srv/altVault"
     su - irods -c '/var/lib/irods/irodsctl stop'
 
     # Moved out of the way so a restarted container skips first-boot setup.

@@ -35,7 +35,11 @@ SQL
     until su - irods -c 'ils' > /dev/null 2>&1; do
         sleep 1
     done
-    su - irods -c "iadmin mkresc altResc unixfilesystem ${HOSTNAME}:/var/lib/irods/altVault"
+    # The vault must lie outside /var/lib/irods: iRODS 5 treats paths below it as protected server
+    # paths and refuses to register replicas there (SYS_INVALID_FILE_PATH, -31000).
+    mkdir -p /srv/altVault
+    chown irods:irods /srv/altVault
+    su - irods -c "iadmin mkresc altResc unixfilesystem ${HOSTNAME}:/srv/altVault"
     kill -TERM "${server_pid}"
     wait "${server_pid}" || true
     # su's child may outlive su itself; wait until the server has really let go of its port.
