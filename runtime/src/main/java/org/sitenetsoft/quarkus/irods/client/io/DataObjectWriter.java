@@ -57,7 +57,7 @@ public final class DataObjectWriter {
             // before flatMap has passed the stream on still finds it and closes it.
             ReplicaSlot slot = new ReplicaSlot(opening);
             return slot.stream()
-                    .flatMap(stream -> writeAll(stream, data, chunkSize)
+                    .flatMap(stream -> writeChunks(stream, data, chunkSize)
                             .flatMap(bytesWritten -> stream.closeThen(true, true, computeChecksum,
                                     conn -> computeChecksum ? storedChecksum(conn, logicalPath)
                                             : Uni.createFrom().<String>nullItem())
@@ -68,8 +68,11 @@ public final class DataObjectWriter {
         });
     }
 
-    /** Writes every chunk in order; completes with the total the server reported. */
-    private static Uni<Long> writeAll(IrodsDataObjectStream stream, Multi<Buffer> data, int chunkSize) {
+    /**
+     * Writes every chunk in order at the stream's current position; completes with the total the
+     * server reported. Also used by {@link ParallelWriter} for each range.
+     */
+    static Uni<Long> writeChunks(IrodsDataObjectStream stream, Multi<Buffer> data, int chunkSize) {
         Coalescer coalescer = new Coalescer(chunkSize);
         return data
                 .onItem().transformToIterable(coalescer::add)
@@ -94,7 +97,7 @@ public final class DataObjectWriter {
     }
 
     /** The checksum the catalog now holds for the object (rcObjStat). */
-    private static Uni<String> storedChecksum(IrodsConnection conn, String logicalPath) {
+    static Uni<String> storedChecksum(IrodsConnection conn, String logicalPath) {
         DataObjInp_PI input = new DataObjInp_PI();
         input.objPath = logicalPath;
         input.KeyValPair_PI = new Kvp().build();

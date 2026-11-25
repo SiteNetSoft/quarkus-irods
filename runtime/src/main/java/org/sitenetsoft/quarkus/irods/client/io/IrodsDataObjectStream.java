@@ -35,7 +35,8 @@ import io.vertx.core.buffer.Buffer;
 
 /**
  * One open replica of a data object, bound to one pooled connection. The connection is held from
- * {@link #open} until {@link #close} has its reply, then given back to the pool exactly once.
+ * {@link #open} until {@link #close} has its reply, then given back to the pool exactly once. (A
+ * stream opened with {@link #openBorrowed} leaves the release to whoever lent the connection.)
  * <p>
  * The server identifies the open replica by an L1 descriptor ({@link #fd()}), valid only on the
  * connection that opened it, so every call of this stream uses that same connection. Calls may be
@@ -51,8 +52,9 @@ public final class IrodsDataObjectStream {
     public static final int SEEK_CUR = 1;
     public static final int SEEK_END = 2;
 
-    private final PooledConnection pooled;
     private final IrodsConnection conn;
+    /** Gives the connection back after the close (a no-op for a borrowed connection). */
+    private final Runnable release;
     private final ObjectMapper json;
     private final int fd;
     private final int replicaNumber;
@@ -60,10 +62,10 @@ public final class IrodsDataObjectStream {
     /** Set by the first close; afterwards every call fails. */
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    private IrodsDataObjectStream(PooledConnection pooled, ObjectMapper json, int fd, int replicaNumber,
-            String replicaToken) {
-        this.pooled = pooled;
-        this.conn = pooled.connection();
+    private IrodsDataObjectStream(IrodsConnection conn, Runnable release, ObjectMapper json, int fd,
+            int replicaNumber, String replicaToken) {
+        this.conn = conn;
+        this.release = release;
         this.json = json;
         this.fd = fd;
         this.replicaNumber = replicaNumber;
@@ -84,15 +86,31 @@ public final class IrodsDataObjectStream {
      */
     public static Uni<IrodsDataObjectStream> open(Uni<PooledConnection> acquire, ObjectMapper json, String logicalPath,
             OpenMode mode, KeyValPair_PI keywords, Executor deliverOn) {
-        Uni<IrodsDataObjectStream> work = acquire.flatMap(pooled -> openOn(pooled, json, logicalPath, mode, keywords));
+        Uni<IrodsDataObjectStream> work = acquire
+                .flatMap(pooled -> openOn(pooled.connection(), pooled::release, json, logicalPath, mode, keywords));
         return HandOff.handOff(work, deliverOn, stream -> stream.close(false, false, false).subscribe().with(
                 ignored -> {
                 }, ignored -> {
                 }));
     }
 
-    private static Uni<IrodsDataObjectStream> openOn(PooledConnection pooled, ObjectMapper json, String logicalPath,
+    /**
+     * Opens the replica on a connection the caller borrowed and gives back itself (as
+     * {@code IrodsPool.withConnections} does): neither a failed open nor {@link #close} releases
+     * it. A connection whose open reply cannot be understood is still marked broken, so the pool
+     * drops it when the caller releases it.
+     * <p>
+     * Unlike {@link #open}, there is no guarded hand-off: the caller must not cancel this open,
+     * and must close the stream it gets.
+     */
+    static Uni<IrodsDataObjectStream> openBorrowed(IrodsConnection conn, ObjectMapper json, String logicalPath,
             OpenMode mode, KeyValPair_PI keywords) {
+        return openOn(conn, () -> {
+        }, json, logicalPath, mode, keywords);
+    }
+
+    private static Uni<IrodsDataObjectStream> openOn(IrodsConnection conn, Runnable release, ObjectMapper json,
+            String logicalPath, OpenMode mode, KeyValPair_PI keywords) {
         DataObjInp_PI input = new DataObjInp_PI();
         input.objPath = logicalPath;
         // Mode of a newly created physical file (rw for the server's service account only), and
@@ -101,10 +119,10 @@ public final class IrodsDataObjectStream {
         input.dataSize = -1;
         input.openFlags = mode.flags();
         input.KeyValPair_PI = keywords;
-        return pooled.connection().request(ApiNumbers.REPLICA_OPEN, input, Buffer.buffer())
+        return conn.request(ApiNumbers.REPLICA_OPEN, input, Buffer.buffer())
                 // The open failed: nothing is open on the server, so the connection simply goes
                 // back (the pool drops it if the failure broke it).
-                .onFailure().invoke(pooled::release)
+                .onFailure().invoke(release)
                 .map(reply -> {
                     // intInfo is the L1 descriptor. The body is a BinBytesBuf_PI holding JSON that
                     // describes the open replica: {"replica_token": "...", "data_object_info":
@@ -117,13 +135,13 @@ public final class IrodsDataObjectStream {
                             throw protocolError("The replica open reply has no data_object_info.replica_number: "
                                     + reply.body(BinBytesBuf_PI.class).buf);
                         }
-                        return new IrodsDataObjectStream(pooled, json, reply.intInfo(), replicaNumber.asInt(),
+                        return new IrodsDataObjectStream(conn, release, json, reply.intInfo(), replicaNumber.asInt(),
                                 info.path("replica_token").asText(null));
                     } catch (RuntimeException e) {
                         // The replica is open but we cannot describe it. Fail closed: drop the
                         // connection, which makes the server agent close the descriptor.
-                        pooled.connection().markBroken();
-                        pooled.release();
+                        conn.markBroken();
+                        release.run();
                         throw e;
                     }
                 });
@@ -228,7 +246,7 @@ public final class IrodsDataObjectStream {
             Uni<T> work = conn.request(ApiNumbers.REPLICA_CLOSE, input, Buffer.buffer())
                     .onFailure().invoke(conn::markBroken)
                     .flatMap(reply -> next.apply(conn))
-                    .onTermination().invoke(pooled::release);
+                    .onTermination().invoke(release);
             // Subscribed here, not by the caller, so a cancellation cannot stop it half-way.
             return Uni.createFrom().emitter(emitter -> work.subscribe().with(emitter::complete, emitter::fail));
         });

@@ -25,12 +25,14 @@ import org.sitenetsoft.quarkus.irods.client.internal.Kvp;
 import org.sitenetsoft.quarkus.irods.client.io.DataObjectReader;
 import org.sitenetsoft.quarkus.irods.client.io.DataObjectWriter;
 import org.sitenetsoft.quarkus.irods.client.io.IrodsDataObjectStream;
+import org.sitenetsoft.quarkus.irods.client.io.ParallelWriter;
 import org.sitenetsoft.quarkus.irods.client.model.ChecksumOptions;
 import org.sitenetsoft.quarkus.irods.client.model.CopyOptions;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsDataObjectStat;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsObjectType;
 import org.sitenetsoft.quarkus.irods.client.model.OpenMode;
 import org.sitenetsoft.quarkus.irods.client.model.OpenOptions;
+import org.sitenetsoft.quarkus.irods.client.model.Range;
 import org.sitenetsoft.quarkus.irods.client.model.ReadOptions;
 import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
 import org.sitenetsoft.quarkus.irods.client.model.TouchOptions;
@@ -313,6 +315,47 @@ public final class IrodsClient implements AutoCloseable {
             Uni<IrodsDataObjectStream> opening = IrodsDataObjectStream.open(pool.acquire(), codec.json(),
                     logicalPath, mode, keywords.build(), null);
             return DataObjectWriter.write(opening, logicalPath, data, options.chunkSize(), opts.computeChecksum());
+        });
+    }
+
+    /**
+     * Writes a data object of {@code size} bytes over up to {@code streams} connections at once,
+     * creating it or replacing its content. The bytes are cut into contiguous ranges, one per
+     * stream (the last takes the remainder), and {@code source} is asked once for each range's
+     * bytes; it must emit exactly the range's length. {@link
+     * org.sitenetsoft.quarkus.irods.client.io.FileRangeSource} serves ranges of a local file.
+     * Fewer streams are used when ranges would otherwise be empty; {@code size == 0} creates an
+     * empty object without asking {@code source}.
+     * <p>
+     * An explicit opt-in: a one-shot {@code Multi} cannot be split into ranges, so {@link #write}
+     * never goes parallel on its own. {@code streams} must be between 1 and {@code pool.maxSize - 1}
+     * (one connection stays free for other work), otherwise the Uni fails with
+     * {@link IllegalArgumentException} before any I/O. {@code opts.append} is not supported.
+     * <p>
+     * If any range fails, the whole write fails with that error, every stream is closed without
+     * updating the catalog (the replica is not marked good) and all connections are released.
+     * See {@link ParallelWriter} for the protocol.
+     */
+    public Uni<WriteResult> writeParallel(String logicalPath, long size, Function<Range, Multi<Buffer>> source,
+            int streams, WriteOptions opts) {
+        return call(() -> {
+            requirePath(logicalPath);
+            int cap = options.pool().maxSize() - 1;
+            if (streams < 1 || streams > cap) {
+                throw new IllegalArgumentException("parallelStreams must be at least 1 and at most pool.maxSize - 1 = "
+                        + cap + ", was " + streams);
+            }
+            if (size < 0) {
+                throw new IllegalArgumentException("size must not be negative: " + size);
+            }
+            if (source == null) {
+                throw new IllegalArgumentException("source must not be null");
+            }
+            if (opts.append()) {
+                throw new IllegalArgumentException("append is not supported by writeParallel");
+            }
+            return ParallelWriter.write(pool, codec.json(), logicalPath, size, source, streams, options.chunkSize(),
+                    opts.resource(), opts.computeChecksum());
         });
     }
 
