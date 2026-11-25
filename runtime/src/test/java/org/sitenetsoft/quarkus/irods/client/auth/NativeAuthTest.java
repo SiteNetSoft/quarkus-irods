@@ -212,6 +212,23 @@ class NativeAuthTest {
     }
 
     @Test
+    void derivedPasswordLoginDoesNotAskForAnotherLimitedPassword() throws Exception {
+        // A reconnect logs in with the time-limited password it already has. Even with a ttl
+        // configured, it must not trade that password for yet another one.
+        expectedPassword = "limited-pw";
+        var derived = new DerivedCredential(AuthScheme.NATIVE, new Password("limited-pw"));
+
+        AuthResult result = AuthFlow.authenticate(conn, derived, options(8))
+                .subscribeAsCompletionStage().get(5, TimeUnit.SECONDS);
+
+        assertThat(conn.info().loggedIn()).isTrue();
+        assertThat(verified).containsExactly("limited-pw");
+        assertThat(result.derived()).isEmpty();
+        assertThat(server.received().stream().filter(f -> f.header().intInfo == ApiNumbers.GET_LIMITED_PASSWORD))
+                .isEmpty();
+    }
+
+    @Test
     void sessionTokenIsRejectedForNative() {
         Throwable t = failure(new SessionToken("token"), 0);
 

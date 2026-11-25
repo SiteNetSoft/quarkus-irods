@@ -32,6 +32,18 @@ public final class AuthFlow {
         };
     }
 
+    /**
+     * Logs {@code c} in again with a credential an earlier login produced (used on reconnect).
+     * A native derived credential is already the time-limited password, so no ttl is requested
+     * with it: trading it for yet another limited password would keep extending its lifetime.
+     */
+    public static Uni<AuthResult> authenticate(IrodsConnection c, DerivedCredential derived, IrodsClientOptions o) {
+        if (derived.scheme() == AuthScheme.NATIVE) {
+            return NativeAuth.authenticate(c, derived.credentials(), o, 0);
+        }
+        return authenticate(c, derived.scheme(), derived.credentials(), o);
+    }
+
     /** CAT_INVALID_AUTHENTICATION as an authentication exception. */
     static IrodsAuthenticationException failure(String message) {
         int code = IRODSErrorCodes.CAT_INVALID_AUTHENTICATION;
