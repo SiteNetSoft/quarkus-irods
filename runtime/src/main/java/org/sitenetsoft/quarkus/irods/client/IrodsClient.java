@@ -12,6 +12,16 @@ import java.util.concurrent.Executor;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.irods.irods4j.low_level.api.IRODSErrorCodes;
+import org.irods.irods4j.low_level.protocol.packing_instructions.ModAVUMetadataInp_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.ModAccessControlInp_PI;
+import org.sitenetsoft.quarkus.irods.client.model.AclOperation;
+import org.sitenetsoft.quarkus.irods.client.model.Avu;
+import org.sitenetsoft.quarkus.irods.client.model.AvuOperation;
+import org.sitenetsoft.quarkus.irods.client.model.IrodsEntity;
+import org.sitenetsoft.quarkus.irods.client.model.Permission;
 import org.irods.irods4j.low_level.protocol.packing_instructions.BinBytesBuf_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.CollInpNew_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjCopyInp_PI;
@@ -431,6 +441,235 @@ public final class IrodsClient implements AutoCloseable {
         return callMulti(() -> {
             requirePath(collection);
             return Listing.list(query -> runQuery(query, null), () -> typeOf(collection), collection, opts);
+        });
+    }
+
+    // ---- Metadata (AVU) -------------------------------------------------------------------------
+    // Request layouts adapted from irods4j IRODSMetadata.java (BSD-3-Clause)
+
+    /** Number of AVUs read per GenQuery2 page by {@link #metadata}. */
+    private static final int METADATA_PAGE_SIZE = 100;
+
+    /** Adds one AVU to the entity (rcModAVUMetadata, like {@code imeta add}). Adding an AVU the entity already has fails. */
+    public Uni<Void> addMetadata(IrodsEntity target, Avu avu) {
+        return modAvu("add", target, avu);
+    }
+
+    /** Removes one exact AVU (attribute, value and unit all match; like {@code imeta rm}). A missing AVU fails. */
+    public Uni<Void> removeMetadata(IrodsEntity target, Avu avu) {
+        return modAvu("rm", target, avu);
+    }
+
+    /**
+     * Sets an attribute like {@code imeta set}: <b>every existing value of that attribute name
+     * is replaced</b> by the given AVU (value and unit); an attribute the entity does not have
+     * yet is simply added. Other attributes are not touched.
+     */
+    public Uni<Void> setMetadata(IrodsEntity target, Avu avu) {
+        return modAvu("set", target, avu);
+    }
+
+    /** One rcModAVUMetadata request: arg0 is the action, arg1 the entity flag (-d, -C, -R, -u). */
+    private Uni<Void> modAvu(String action, IrodsEntity target, Avu avu) {
+        return call(() -> {
+            requireTarget(target);
+            if (avu == null) {
+                throw new IllegalArgumentException("avu must not be null");
+            }
+            ModAVUMetadataInp_PI input = new ModAVUMetadataInp_PI();
+            input.arg0 = action;
+            input.arg1 = target.modAvuFlag();
+            input.arg2 = target.name();
+            input.arg3 = avu.attribute();
+            input.arg4 = avu.value();
+            input.arg5 = avu.unit() == null ? "" : avu.unit();
+            // arg6 to arg9 stay null: the codec sends them as empty strings. No keywords.
+            input.KeyValPair_PI = new Kvp().build();
+            return pool.withConnection(conn -> conn.request(ApiNumbers.MOD_AVU_METADATA, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    /**
+     * Applies several add/remove operations to one entity in one request
+     * (rc_atomic_apply_metadata_operations, API 20002). The server runs them in one database
+     * transaction, in order: if any operation fails, none of them takes effect and the call fails.
+     * The JSON request is {@code {"admin_mode":false,"entity_name":..,"entity_type":..,
+     * "operations":[{"operation":"add"|"remove","attribute":..,"value":..,"units":..}]}}.
+     */
+    public Uni<Void> atomicMetadata(IrodsEntity target, List<AvuOperation> ops) {
+        return call(() -> {
+            requireTarget(target);
+            if (ops == null || ops.isEmpty()) {
+                throw new IllegalArgumentException("ops must not be null or empty");
+            }
+            List<Map<String, Object>> operations = new ArrayList<>();
+            for (AvuOperation op : ops) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("operation", op.op().wire());
+                m.put("attribute", op.avu().attribute());
+                m.put("value", op.avu().value());
+                m.put("units", op.avu().unit() == null ? "" : op.avu().unit());
+                operations.add(m);
+            }
+            Map<String, Object> json = new LinkedHashMap<>();
+            json.put("admin_mode", false);
+            json.put("entity_name", target.name());
+            json.put("entity_type", target.atomicType());
+            json.put("operations", operations);
+            return atomicRequest(ApiNumbers.ATOMIC_APPLY_METADATA_OPERATIONS, json);
+        });
+    }
+
+    /**
+     * Streams the AVUs of an entity ordered by attribute, value, unit. A missing unit reads as
+     * the empty string. Pages of {@value #METADATA_PAGE_SIZE} rows are read as the subscriber
+     * asks. An entity that does not exist fails with {@link IrodsNotFoundException}; one that
+     * exists without metadata is an empty stream. Names are matched literally.
+     */
+    public Multi<Avu> metadata(IrodsEntity target) {
+        return callMulti(() -> {
+            requireTarget(target);
+            String query = metadataQuery(target);
+            return Multi.createFrom().deferred(() -> {
+                AtomicBoolean any = new AtomicBoolean();
+                AtomicReference<Avu> previous = new AtomicReference<>();
+                return GenQuery2.stream(q -> runQuery(q, null), query, METADATA_PAGE_SIZE)
+                        // The catalog query is an outer join: an entity without metadata still
+                        // returns one row with an empty (or null) attribute. That is no AVU.
+                        .filter(row -> row.get(0) != null && !row.get(0).isEmpty())
+                        .map(row -> new Avu(row.get(0), row.get(1), row.get(2) == null ? "" : row.get(2)))
+                        // A data object is joined with its replicas, so each AVU comes once per
+                        // replica; rows are sorted, so the copies are neighbours.
+                        .filter(avu -> !avu.equals(previous.getAndSet(avu)))
+                        .invoke(avu -> any.set(true))
+                        // An empty result does not tell a missing entity from one without
+                        // metadata, so only then ask whether the entity exists.
+                        .onCompletion().switchTo(() -> any.get() ? Multi.createFrom().<Avu>empty()
+                                : requireExists(target).onItem().<Avu>transformToMulti(v -> Multi.createFrom().empty()));
+            });
+        });
+    }
+
+    private static String metadataQuery(IrodsEntity target) {
+        return switch (target) {
+            case IrodsEntity.DataObject d -> {
+                int slash = d.path().lastIndexOf('/');
+                String coll = slash <= 0 ? "/" : d.path().substring(0, slash);
+                yield "select META_DATA_ATTR_NAME, META_DATA_ATTR_VALUE, META_DATA_ATTR_UNITS where COLL_NAME = "
+                        + GenQuery2.literal(coll) + " and DATA_NAME = " + GenQuery2.literal(d.path().substring(slash + 1))
+                        + " order by META_DATA_ATTR_NAME, META_DATA_ATTR_VALUE, META_DATA_ATTR_UNITS";
+            }
+            case IrodsEntity.Collection c -> "select META_COLL_ATTR_NAME, META_COLL_ATTR_VALUE, META_COLL_ATTR_UNITS where COLL_NAME = "
+                    + GenQuery2.literal(GenQuery2.trimTrailingSlashes(c.path()))
+                    + " order by META_COLL_ATTR_NAME, META_COLL_ATTR_VALUE, META_COLL_ATTR_UNITS";
+            case IrodsEntity.Resource r -> "select META_RESC_ATTR_NAME, META_RESC_ATTR_VALUE, META_RESC_ATTR_UNITS where RESC_NAME = "
+                    + GenQuery2.literal(r.name())
+                    + " order by META_RESC_ATTR_NAME, META_RESC_ATTR_VALUE, META_RESC_ATTR_UNITS";
+            case IrodsEntity.User u -> "select META_USER_ATTR_NAME, META_USER_ATTR_VALUE, META_USER_ATTR_UNITS where USER_NAME = "
+                    + GenQuery2.literal(u.name())
+                    + " order by META_USER_ATTR_NAME, META_USER_ATTR_VALUE, META_USER_ATTR_UNITS";
+        };
+    }
+
+    /** Completes if the entity exists, fails with {@link IrodsNotFoundException} if not. */
+    private Uni<Void> requireExists(IrodsEntity target) {
+        Uni<Boolean> found = switch (target) {
+            case IrodsEntity.DataObject d -> typeOf(d.path()).map(t -> t == IrodsObjectType.DATA_OBJECT)
+                    .onFailure(IrodsNotFoundException.class).recoverWithItem(false);
+            case IrodsEntity.Collection c -> typeOf(c.path()).map(t -> t == IrodsObjectType.COLLECTION)
+                    .onFailure(IrodsNotFoundException.class).recoverWithItem(false);
+            case IrodsEntity.Resource r -> runQuery("select RESC_NAME where RESC_NAME = " + GenQuery2.literal(r.name()), null)
+                    .map(rows -> !rows.isEmpty());
+            case IrodsEntity.User u -> runQuery("select USER_NAME where USER_NAME = " + GenQuery2.literal(u.name()), null)
+                    .map(rows -> !rows.isEmpty());
+        };
+        return found.onItem().transformToUni(yes -> yes
+                ? Uni.createFrom().<Void>nullItem()
+                : Uni.createFrom().<Void>failure(new IrodsNotFoundException(IRODSErrorCodes.CAT_NO_ROWS_FOUND,
+                        "CAT_NO_ROWS_FOUND", "No such " + target.atomicType() + ": " + target.name(), List.of())));
+    }
+
+    private static void requireTarget(IrodsEntity target) {
+        if (target == null) {
+            throw new IllegalArgumentException("target must not be null");
+        }
+        if (target instanceof IrodsEntity.DataObject || target instanceof IrodsEntity.Collection) {
+            requirePath(target.name());
+        }
+    }
+
+    /** Sends a JSON document in a BinBytesBuf_PI to an atomic API and discards the reply. */
+    private Uni<Void> atomicRequest(int apiNumber, Map<String, Object> json) {
+        BinBytesBuf_PI input = new BinBytesBuf_PI();
+        try {
+            input.buf = codec.json().writeValueAsString(json);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("Cannot build the request", e);
+        }
+        input.buflen = input.buf.getBytes(StandardCharsets.UTF_8).length;
+        return pool.withConnection(conn -> conn.request(apiNumber, input, Buffer.buffer())).replaceWithVoid();
+    }
+
+    // ---- ACLs -----------------------------------------------------------------------------------
+
+    /**
+     * Sets the permission of a user or group on a collection or data object (rcModAccessControl,
+     * like {@code ichmod}); {@link Permission#NULL} removes it. {@code zone} may be null for the
+     * user's own zone, or the user may be given as {@code name#zone}. {@code recursive} applies
+     * to everything below a collection as well.
+     */
+    public Uni<Void> setPermission(String path, String user, String zone, Permission p, boolean recursive) {
+        return call(() -> {
+            requirePath(path);
+            if (user == null || user.isBlank()) {
+                throw new IllegalArgumentException("user must not be null or blank");
+            }
+            if (p == null) {
+                throw new IllegalArgumentException("permission must not be null");
+            }
+            String name = user;
+            String userZone = zone == null ? "" : zone;
+            int hash = user.indexOf('#');
+            if (zone == null && hash > 0) {
+                name = user.substring(0, hash);
+                userZone = user.substring(hash + 1);
+            }
+            ModAccessControlInp_PI input = new ModAccessControlInp_PI();
+            input.recursiveFlag = recursive ? 1 : 0;
+            input.accessLevel = p.wire();
+            input.userName = name;
+            input.zone = userZone;
+            input.path = path;
+            return pool.withConnection(conn -> conn.request(ApiNumbers.MOD_ACCESS_CONTROL, input, Buffer.buffer()))
+                    .replaceWithVoid();
+        });
+    }
+
+    /**
+     * Applies several ACL changes to one path in one request (rc_atomic_apply_acl_operations,
+     * API 20005); the server applies them in one transaction, so a failure leaves the ACL
+     * unchanged. JSON request: {@code {"logical_path":..,"admin_mode":false,"operations":
+     * [{"entity_name":..,"acl":"read"|"write"|"own"|"null"}]}}.
+     */
+    public Uni<Void> atomicAcl(String path, List<AclOperation> ops) {
+        return call(() -> {
+            requirePath(path);
+            if (ops == null || ops.isEmpty()) {
+                throw new IllegalArgumentException("ops must not be null or empty");
+            }
+            List<Map<String, Object>> operations = new ArrayList<>();
+            for (AclOperation op : ops) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("entity_name", op.entityName());
+                m.put("acl", op.permission().wire());
+                operations.add(m);
+            }
+            Map<String, Object> json = new LinkedHashMap<>();
+            json.put("logical_path", path);
+            json.put("admin_mode", false);
+            json.put("operations", operations);
+            return atomicRequest(ApiNumbers.ATOMIC_APPLY_ACL_OPERATIONS, json);
         });
     }
 
