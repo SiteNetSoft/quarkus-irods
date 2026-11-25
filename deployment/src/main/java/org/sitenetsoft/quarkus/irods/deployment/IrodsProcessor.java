@@ -17,6 +17,7 @@ import io.quarkus.deployment.annotations.BuildStep;
 import io.quarkus.deployment.builditem.CombinedIndexBuildItem;
 import io.quarkus.deployment.builditem.IndexDependencyBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
+import io.quarkus.deployment.builditem.nativeimage.RuntimeInitializedClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.smallrye.health.deployment.spi.HealthBuildItem;
@@ -104,5 +105,14 @@ class IrodsProcessor {
         providers.produce(ServiceProviderBuildItem.allProvidersFromClassPath("javax.xml.stream.XMLEventFactory"));
         providers.produce(new ServiceProviderBuildItem("com.fasterxml.jackson.core.JsonFactory",
                 "com.fasterxml.jackson.dataformat.xml.XmlFactory"));
+    }
+
+    /**
+     * Handshake keeps a static SecureRandom (the TLS shared secret). native-image refuses a seeded
+     * Random in the image heap, so the class is initialised at run time, not at build time.
+     */
+    @BuildStep
+    RuntimeInitializedClassBuildItem handshakeRandom() {
+        return new RuntimeInitializedClassBuildItem("org.sitenetsoft.quarkus.irods.client.connection.Handshake");
     }
 }
