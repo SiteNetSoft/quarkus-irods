@@ -5,10 +5,19 @@ plugins {
 dependencies {
     implementation enforcedPlatform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
     implementation project(':runtime')
+    implementation 'io.quarkus:quarkus-rest-jackson'
 
     testImplementation 'io.quarkus:quarkus-junit5'
+    testImplementation 'io.rest-assured:rest-assured'
+    testImplementation 'org.assertj:assertj-core:3.27.7'
+    // InteropTest talks to the same server through irods4j directly (log4j-core excluded, as in runtime).
+    testImplementation('org.irods:irods4j:0.8.0') {
+        exclude group: 'org.apache.logging.log4j', module: 'log4j-core'
+    }
 }
 
+// The dev image is started by the Dev Service through Testcontainers; point it at Podman.
+// (Set DOCKER_HOST and TESTCONTAINERS_RYUK_DISABLED in the environment, see the task brief.)
 tasks.named('test') {
     useJUnitPlatform()
 }
