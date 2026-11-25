@@ -11,6 +11,11 @@ dependencies {
     implementation 'io.quarkus:quarkus-devservices-deployment'
     implementation 'io.quarkus:quarkus-devservices-common'
     implementation 'org.testcontainers:testcontainers'
+    // SPI jars only: they hold the build items (HealthBuildItem, CardPageBuildItem), not the features.
+    // Build steps that use them are safe in apps without smallrye-health or Dev UI. There is no
+    // micrometer SPI artifact in 3.40: the metrics step needs only the MICROMETER capability.
+    implementation 'io.quarkus:quarkus-smallrye-health-spi'
+    implementation 'io.quarkus:quarkus-devui-deployment-spi'
     implementation project(':runtime')
 
     annotationProcessor enforcedPlatform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
@@ -18,6 +23,15 @@ dependencies {
 
     testImplementation 'io.quarkus:quarkus-junit5-internal'
     testImplementation 'org.assertj:assertj-core:3.27.7'
+    testImplementation 'io.quarkus:quarkus-junit5'
+    testImplementation 'io.quarkus:quarkus-devui-test-spi'
+    testImplementation 'io.quarkus:quarkus-devui-deployment'
+    testImplementation 'io.quarkus:quarkus-devui'
+    testImplementation 'io.quarkus:quarkus-smallrye-health-deployment'
+    testImplementation 'io.quarkus:quarkus-micrometer-registry-prometheus-deployment'
+    testImplementation 'io.quarkus:quarkus-micrometer-registry-prometheus'
+    testImplementation 'io.quarkus:quarkus-vertx-http-deployment'
+    testImplementation 'io.rest-assured:rest-assured'
 }
 
 tasks.named('test') {

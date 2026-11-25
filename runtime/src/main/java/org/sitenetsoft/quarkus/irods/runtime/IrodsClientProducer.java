@@ -49,10 +49,20 @@ public class IrodsClientProducer {
         this.tlsRegistry = tlsRegistry;
     }
 
+    /** The client this producer made, or null before the first use. Lets metrics look without creating. */
+    private volatile IrodsClient created;
+
     @Produces
     @ApplicationScoped
     public IrodsClient irodsClient() {
-        return IrodsClient.create(vertx, toOptions(), authenticator);
+        IrodsClient client = IrodsClient.create(vertx, toOptions(), authenticator);
+        created = client;
+        return client;
+    }
+
+    /** The real client if it has been created already, else null. Never creates it. */
+    IrodsClient currentClient() {
+        return created;
     }
 
     @Produces
@@ -62,6 +72,7 @@ public class IrodsClientProducer {
     }
 
     void closeClient(@Disposes IrodsClient client) {
+        created = null;
         try {
             client.closeAsync().await().atMost(CLOSE_TIMEOUT);
         } catch (RuntimeException e) {
