@@ -74,7 +74,9 @@ COPY --chmod=755 entrypoint.sh /
 
 EXPOSE 1247
 
-# Healthy once rods can list its home collection (setup done, server answering).
-HEALTHCHECK --interval=5s --timeout=10s --start-period=30s --retries=3 CMD su - irods -c ils
+# Healthy once the final server was started (marker written by entrypoint.sh right before exec;
+# the temporary first-boot server never counts) and rods can list its home collection.
+HEALTHCHECK --interval=5s --timeout=10s --start-period=30s --retries=3 \
+    CMD test -f /var/lib/irods/final-server-started && su - irods -c ils
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]

@@ -26,14 +26,18 @@ import io.vertx.core.Vertx;
  * first test class that needs it and stopped when the JVM exits.
  * <p>
  * The image comes from system property {@value #IMAGE_PROPERTY} (default {@value #DEFAULT_IMAGE})
- * and must exist locally (devservices-image/build.sh); it is never pulled. The container is
- * ready once a native login as rods succeeds: the image runs its first-boot setup, which starts
- * and stops the server more than once, so an open port alone proves nothing.
+ * and must exist locally (devservices-image/build.sh); it is never pulled. The image's first-boot
+ * setup starts and stops a temporary server (which already accepts logins, but before altResc
+ * exists), so the fixture first waits for the image's {@value #READY_LOG_LINE} log line, printed
+ * right before the final server starts, and then for a native login as rods to succeed.
  */
 public final class IrodsServerFixture implements BeforeAllCallback {
 
     public static final String IMAGE_PROPERTY = "irods.test.image";
     public static final String DEFAULT_IMAGE = "ghcr.io/sitenetsoft/quarkus-irods-dev:5.1.0";
+
+    /** Printed by the dev images' entrypoint.sh right before it execs the final server. */
+    public static final String READY_LOG_LINE = "quarkus-irods-dev: starting final server";
 
     private static final int IRODS_PORT = 1247;
     private static final String ZONE = "tempZone";
@@ -101,7 +105,9 @@ public final class IrodsServerFixture implements BeforeAllCallback {
                 .withExposedPorts(IRODS_PORT)
                 // Local images only: they are built by devservices-image/build.sh, never pulled.
                 .withImagePullPolicy(name -> false)
-                .waitingFor(Wait.forListeningPort().withStartupTimeout(READY_TIMEOUT));
+                // Only the final server: the temporary first-boot one never prints this line.
+                .waitingFor(Wait.forLogMessage(".*" + READY_LOG_LINE + ".*\\n", 1)
+                        .withStartupTimeout(READY_TIMEOUT));
         c.start();
         // Ryuk (Testcontainers' reaper) is disabled under podman, so stop the container ourselves.
         Runtime.getRuntime().addShutdownHook(new Thread(c::stop, "irods-test-container-stop"));

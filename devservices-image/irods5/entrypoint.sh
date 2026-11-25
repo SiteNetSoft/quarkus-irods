@@ -4,6 +4,11 @@
 # second resource altResc on first boot.
 set -euo pipefail
 
+# Readiness marker: only the final server counts as ready, never the temporary first-boot one.
+# Cleared first, so a marker left by a previous boot (container restart) cannot signal ready.
+ready_marker=/var/lib/irods/final-server-started
+rm -f "${ready_marker}"
+
 # The catalog database runs in this container.
 service postgresql start
 until pg_isready -h localhost -q; do
@@ -42,5 +47,8 @@ SQL
     mv "${unattended_install_file}" "${unattended_install_file}.processed"
 fi
 
-echo "Starting server"
+# The HEALTHCHECK requires the marker; the log line is what IrodsServerFixture (and the Dev
+# Service) wait for. Both come right before exec, so they mean "the final server is starting".
+touch "${ready_marker}"
+echo "quarkus-irods-dev: starting final server"
 exec su - irods -c 'irodsServer --stdout'
