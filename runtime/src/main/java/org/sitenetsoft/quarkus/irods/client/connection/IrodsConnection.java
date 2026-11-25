@@ -207,6 +207,14 @@ public final class IrodsConnection {
         return info;
     }
 
+    /**
+     * Records a completed login. Internal: called by the authentication flow, not user API.
+     */
+    public void markAuthenticated(String sessionSignature) {
+        info.setSessionSignature(sessionSignature);
+        info.setLoggedIn(true);
+    }
+
     /** False once the connection failed, was marked broken or was disconnected. */
     public boolean isUsable() {
         return !broken;
