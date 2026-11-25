@@ -153,15 +153,30 @@ public final class IrodsClient implements AutoCloseable {
             requirePath(logicalPath);
             DataObjInp_PI input = new DataObjInp_PI();
             input.objPath = logicalPath;
+            // forceChksum (not forceFlag, which this API ignores) makes the server recompute the
+            // checksum even if the catalog has one. verifyChksum makes it compare the computed value
+            // with the stored one and fail on a mismatch.
             Kvp keywords = new Kvp()
-                    .flagIf(opts.force(), Keywords.FORCE_FLAG)
+                    .flagIf(opts.force(), Keywords.FORCE_CHKSUM)
                     .flagIf(opts.verify(), Keywords.VERIFY_CHKSUM);
             if (opts.replicaNumber() != null) {
                 keywords.put(Keywords.REPL_NUM, String.valueOf(opts.replicaNumber()));
             }
             input.KeyValPair_PI = keywords.build();
-            return pool.withConnection(conn -> conn.request(ApiNumbers.DATA_OBJ_CHKSUM, input, Buffer.buffer()))
-                    .map(reply -> reply.body(STR_PI.class).myStr);
+            return pool.withConnection(conn -> conn.request(ApiNumbers.DATA_OBJ_CHKSUM, input, Buffer.buffer())
+                    .flatMap(reply -> {
+                        if (reply.body().length() > 0) {
+                            return Uni.createFrom().item(reply.body(STR_PI.class).myStr);
+                        }
+                        // A successful verify answers with status only and no checksum string. The
+                        // data object is now known to match, so read the stored value the plain way.
+                        DataObjInp_PI plain = new DataObjInp_PI();
+                        plain.objPath = logicalPath;
+                        plain.KeyValPair_PI = opts.replicaNumber() == null ? new Kvp().build()
+                                : new Kvp().put(Keywords.REPL_NUM, String.valueOf(opts.replicaNumber())).build();
+                        return conn.request(ApiNumbers.DATA_OBJ_CHKSUM, plain, Buffer.buffer())
+                                .map(r -> r.body(STR_PI.class).myStr);
+                    }));
         });
     }
 

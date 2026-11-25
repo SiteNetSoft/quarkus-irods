@@ -255,7 +255,7 @@ quarkus-irods/
 - [ ] **Step 1: Write the Dockerfiles.** Adapt irods4j's `src/test/resources/docker` setup, which is BSD-3, into one all-in-one image per major.
   - `irods5` is `FROM ubuntu:24.04` and installs `postgresql`, plus `irods-server`, `irods-database-plugin-postgres`, `irods-runtime` and `irods-icommands` at `5.1.0-0~noble`.
   - `irods4` is `FROM ubuntu:22.04` with `4.3.5-0~jammy`.
-  - On first boot, `entrypoint.sh` starts PostgreSQL, creates role `irods` and database `ICAT`, substitutes `$HOSTNAME` into `unattended_install.json`, runs `setup_irods.py`, and starts the server in the background. It then creates resource `altResc` with `iadmin mkresc altResc unixfilesystem $HOSTNAME:/var/lib/irods/altVault`, and runs `irodsServer --stdout` in the foreground.
+  - On first boot, `entrypoint.sh` starts PostgreSQL, creates role `irods` and database `ICAT`, substitutes `$HOSTNAME` into `unattended_install.json`, runs `setup_irods.py`, and starts the server in the background. It then creates resource `altResc` with `iadmin mkresc altResc unixfilesystem $HOSTNAME:/srv/altVault` (the entrypoint creates that directory first; a vault below `/var/lib/irods` is a protected server path in iRODS 5.1 and replication into it fails with SYS_INVALID_FILE_PATH), and runs `irodsServer --stdout` in the foreground.
   - The server `client_server_policy` is `CS_NEG_REFUSE`.
   - Add `HEALTHCHECK CMD su - irods -c ils`.
 - [ ] **Step 2: Build both images.** Run `DOCKER_HOST=… ./devservices-image/build.sh 5.1.0` and `… 4.3.5`. Expect both to build. Then run one with `podman run -d -p 1247:1247` and check that `podman healthcheck run <id>` reports healthy within 3 minutes. Stop it.

@@ -11,7 +11,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjInfo_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjInp_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.ModDataObjMeta_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.Genquery2Input_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.OpenedDataObjInp_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
@@ -219,6 +221,68 @@ class IrodsClientObjectsTest {
                 });
             }).replaceWithVoid();
         }).await().atMost(TIMEOUT);
+    }
+
+    @Test
+    void checksumUsesStoredValueUnlessForced() {
+        String a = base + "/stored.txt";
+        createWithContent(a, "checksum me");
+        String real = client.checksum(a, ChecksumOptions.defaults()).await().atMost(TIMEOUT);
+        setStoredChecksum(a, "sha2:BOGUS");
+
+        // Without force the server answers with what the catalog holds.
+        assertThat(client.checksum(a, ChecksumOptions.defaults()).await().atMost(TIMEOUT)).isEqualTo("sha2:BOGUS");
+        // With force it reads the file again and replaces the catalog value.
+        assertThat(client.checksum(a, new ChecksumOptions(true, false, null)).await().atMost(TIMEOUT))
+                .isEqualTo(real);
+        assertThat(client.checksum(a, ChecksumOptions.defaults()).await().atMost(TIMEOUT)).isEqualTo(real);
+    }
+
+    @Test
+    void checksumVerifyFailsOnMismatchAndPassesOnMatch() {
+        String a = base + "/verify.txt";
+        createWithContent(a, "verify me");
+        String real = client.checksum(a, ChecksumOptions.defaults()).await().atMost(TIMEOUT);
+
+        assertThat(client.checksum(a, new ChecksumOptions(false, true, null)).await().atMost(TIMEOUT))
+                .isEqualTo(real);
+
+        setStoredChecksum(a, "sha2:BOGUS");
+        assertThatThrownBy(() -> client.checksum(a, new ChecksumOptions(false, true, null)).await().atMost(TIMEOUT))
+                .isInstanceOf(IrodsException.class);
+    }
+
+    @Test
+    void checksumOfAGivenReplica() {
+        String a = base + "/replica.txt";
+        createWithContent(a, "replica");
+        assertThat(client.checksum(a, new ChecksumOptions(false, false, 0)).await().atMost(TIMEOUT))
+                .startsWith("sha2:");
+        // There is no replica 7: the server must say so, not answer with another replica's checksum.
+        assertThatThrownBy(() -> client.checksum(a, new ChecksumOptions(false, false, 7)).await().atMost(TIMEOUT))
+                .isInstanceOf(IrodsException.class);
+    }
+
+    @Test
+    void nonRecursiveRemoveOfNonEmptyCollectionFails() {
+        String dir = base + "/full";
+        client.createCollection(dir, true).await().atMost(TIMEOUT);
+        client.touch(dir + "/x.txt", TouchOptions.defaults()).await().atMost(TIMEOUT);
+
+        assertThatThrownBy(() -> client.removeCollection(dir, new RemoveOptions(true, false)).await().atMost(TIMEOUT))
+                .isInstanceOf(IrodsException.class);
+        assertThat(client.exists(dir).await().atMost(TIMEOUT)).isTrue();
+        assertThat(client.exists(dir + "/x.txt").await().atMost(TIMEOUT)).isTrue();
+    }
+
+    /** Overwrites the catalog's checksum with rcModDataObjMeta (622), the same way irods4j's tests do. */
+    private static void setStoredChecksum(String path, String checksum) {
+        ModDataObjMeta_PI input = new ModDataObjMeta_PI();
+        input.DataObjInfo_PI = new DataObjInfo_PI();
+        input.DataObjInfo_PI.objPath = path;
+        input.DataObjInfo_PI.KeyValPair_PI = new Kvp().build();
+        input.KeyValPair_PI = new Kvp().put("chksum", checksum).build();
+        client.withConnection(conn -> conn.request(622, input, Buffer.buffer())).await().atMost(TIMEOUT);
     }
 
     @Test

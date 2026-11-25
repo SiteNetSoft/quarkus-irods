@@ -9,6 +9,8 @@ import org.irods.irods4j.low_level.api.IRODSKeywords;
 public final class Keywords {
 
     public static final String FORCE_FLAG = IRODSKeywords.FORCE_FLAG;
+    /** "forceChksum": recompute a checksum the catalog already has. NOT forceFlag, which checksum ignores. */
+    public static final String FORCE_CHKSUM = IRODSKeywords.FORCE_CHKSUM;
     public static final String RESC_NAME = IRODSKeywords.RESC_NAME;
     public static final String DEST_RESC_NAME = IRODSKeywords.DEST_RESC_NAME;
     public static final String REPL_NUM = IRODSKeywords.REPL_NUM;
