@@ -23,6 +23,7 @@ class IrodsClientOptionsTest {
         assertThat(o.authScheme()).isEqualTo(AuthScheme.NATIVE);
         assertThat(o.authTtlHours()).isZero();
         assertThat(o.allowInsecurePam()).isFalse();
+        assertThat(o.allowInsecureIrodsScheme()).isFalse();
         assertThat(o.negotiation()).isEqualTo(Negotiation.REQUIRE);
         assertThat(o.trustOptions()).isNull();
         assertThat(o.keyCertOptions()).isNull();

@@ -221,18 +221,6 @@ class NativeAuthTest {
     }
 
     @Test
-    void schemeNotYetSupportedFailsClosed() throws Exception {
-        try {
-            AuthFlow.authenticate(conn, AuthScheme.PAM_PASSWORD, new Password("x"), options(0))
-                    .subscribeAsCompletionStage().get(5, TimeUnit.SECONDS);
-            throw new AssertionError("expected failure");
-        } catch (ExecutionException e) {
-            assertThat(e.getCause()).isInstanceOf(IrodsAuthenticationException.class);
-        }
-        assertThat(conn.info().loggedIn()).isFalse();
-    }
-
-    @Test
     void credentialsToStringNeverRevealsValue() {
         assertThat(new Password("s3cret").toString()).doesNotContain("s3cret");
         assertThat(new SessionToken("t0ken").toString()).doesNotContain("t0ken");

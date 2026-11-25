@@ -20,6 +20,7 @@ import io.vertx.core.net.TrustOptions;
  * @param authScheme how to authenticate
  * @param authTtlHours lifetime requested for time-limited passwords; 0 = server default
  * @param allowInsecurePam allow PAM passwords over a connection that is not TLS
+ * @param allowInsecureIrodsScheme allow the irods scheme's password or session token over a connection that is not TLS
  * @param negotiation the client's TLS policy
  * @param trustOptions certificates to trust for TLS; null = the JVM's default trust store
  * @param keyCertOptions client certificate for TLS, or null
@@ -46,6 +47,7 @@ public record IrodsClientOptions(
         AuthScheme authScheme,
         int authTtlHours,
         boolean allowInsecurePam,
+        boolean allowInsecureIrodsScheme,
         Negotiation negotiation,
         TrustOptions trustOptions,
         KeyCertOptions keyCertOptions,
@@ -80,6 +82,7 @@ public record IrodsClientOptions(
         private AuthScheme authScheme = AuthScheme.NATIVE;
         private int authTtlHours = 0;
         private boolean allowInsecurePam = false;
+        private boolean allowInsecureIrodsScheme = false;
         private Negotiation negotiation = Negotiation.REQUIRE;
         private TrustOptions trustOptions;
         private KeyCertOptions keyCertOptions;
@@ -141,6 +144,11 @@ public record IrodsClientOptions(
 
         public Builder allowInsecurePam(boolean allowInsecurePam) {
             this.allowInsecurePam = allowInsecurePam;
+            return this;
+        }
+
+        public Builder allowInsecureIrodsScheme(boolean allowInsecureIrodsScheme) {
+            this.allowInsecureIrodsScheme = allowInsecureIrodsScheme;
             return this;
         }
 
@@ -243,7 +251,7 @@ public record IrodsClientOptions(
             return new IrodsClientOptions(host, port, zone, username,
                     proxyUsername == null ? username : proxyUsername,
                     proxyZone == null ? zone : proxyZone,
-                    authScheme, authTtlHours, allowInsecurePam, negotiation,
+                    authScheme, authTtlHours, allowInsecurePam, allowInsecureIrodsScheme, negotiation,
                     trustOptions, keyCertOptions, verifyHostname,
                     encryptionAlgorithm, encryptionKeySize, encryptionSaltSize, encryptionHashRounds,
                     appName, tcpNoDelay, connectTimeout, pool, chunkSize, parallelStreams, defaultResource);

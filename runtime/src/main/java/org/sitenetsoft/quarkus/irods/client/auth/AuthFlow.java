@@ -21,14 +21,14 @@ public final class AuthFlow {
     /**
      * Logs {@code c} in. On success {@code c.info().loggedIn()} is true. Fails with
      * {@link IrodsAuthenticationException} on wrong credentials, wrong credential type or a
-     * scheme that is not supported yet.
+     * secret that would be sent over a connection that is not TLS without the matching allow option.
      */
     public static Uni<AuthResult> authenticate(IrodsConnection c, AuthScheme scheme, IrodsCredentials creds,
             IrodsClientOptions o) {
         return switch (scheme) {
             case NATIVE -> NativeAuth.authenticate(c, creds, o);
-            // pam_password and irods are added with Task 7.
-            default -> Uni.createFrom().failure(failure("Authentication scheme not supported: " + scheme.wireName()));
+            case PAM_PASSWORD -> PamPasswordAuth.authenticate(c, creds, o);
+            case IRODS -> IrodsSchemeAuth.authenticate(c, creds, o);
         };
     }
 

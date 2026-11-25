@@ -6,7 +6,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 
 import org.irods.irods4j.common.Obfuscation;
-import org.irods.irods4j.low_level.protocol.packing_instructions.BinBytesBuf_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.GetLimitedPasswordInp_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.GetLimitedPasswordOut_PI;
 import org.sitenetsoft.quarkus.irods.client.AuthScheme;
@@ -15,9 +14,7 @@ import org.sitenetsoft.quarkus.irods.client.IrodsCredentials;
 import org.sitenetsoft.quarkus.irods.client.IrodsCredentials.Password;
 import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
 import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
-import org.sitenetsoft.quarkus.irods.client.connection.IrodsReply;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -69,14 +66,23 @@ final class NativeAuth {
     }
 
     static Uni<AuthResult> authenticate(IrodsConnection conn, IrodsCredentials creds, IrodsClientOptions options) {
+        return authenticate(conn, creds, options, options.authTtlHours());
+    }
+
+    /**
+     * Same, with an explicit ttl. pam_password passes 0 here: its ttl was already spent on the
+     * PAM request, and the time-limited password it got back must not be exchanged again.
+     */
+    static Uni<AuthResult> authenticate(IrodsConnection conn, IrodsCredentials creds, IrodsClientOptions options,
+            int ttlHours) {
         // Fail closed: a token is not a password, and guessing would send the wrong secret.
         if (!(creds instanceof Password password)) {
             return Uni.createFrom().failure(AuthFlow.failure("Native authentication needs a Password credential"));
         }
         ObjectNode context = JSON.createObjectNode();
         context.put(PASSWORD, password.value());
-        if (options.authTtlHours() != 0) {
-            context.put(TTL, String.valueOf(options.authTtlHours()));
+        if (ttlHours != 0) {
+            context.put(TTL, String.valueOf(ttlHours));
         }
         context.put("scheme", AuthScheme.NATIVE.wireName());
         return new NativeAuth(conn, options).run(CLIENT_START, context);
@@ -209,30 +215,11 @@ final class NativeAuth {
 
     // ------------------------------------------------------------ wire
 
-    /**
-     * Sends the context as BinBytesBuf_PI (buflen + base64 of the JSON) to API 110000 and parses
-     * the reply the same way. The password is removed from what is sent.
-     */
+    /** Sends the context to API 110000 with the password removed. */
     private Uni<ObjectNode> send(ObjectNode context) {
         ObjectNode message = context.deepCopy();
         message.remove(PASSWORD);
-        String json = message.toString();
-        var body = new BinBytesBuf_PI();
-        body.buf = json;
-        body.buflen = json.getBytes(StandardCharsets.UTF_8).length;
-        return conn.request(ApiNumbers.AUTHENTICATION, body, Buffer.buffer()).map(NativeAuth::parseReply);
-    }
-
-    private static ObjectNode parseReply(IrodsReply reply) {
-        try {
-            JsonNode node = JSON.readTree(reply.body(BinBytesBuf_PI.class).buf);
-            if (node instanceof ObjectNode object) {
-                return object;
-            }
-        } catch (Exception e) {
-            throw AuthFlow.failure("Unreadable authentication reply: " + e.getMessage());
-        }
-        throw AuthFlow.failure("Authentication reply is not a JSON object");
+        return AuthWire.send(conn, message);
     }
 
     /** The server's reply never contains the password, so carry it over from the request context. */
