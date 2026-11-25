@@ -4,7 +4,9 @@ package org.sitenetsoft.quarkus.irods.client;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Function;
@@ -15,26 +17,36 @@ import org.irods.irods4j.low_level.protocol.packing_instructions.CollInpNew_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjCopyInp_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjInp_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.RodsObjStat_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.GenQueryOut_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.SpecificQueryInp_PI;
+import org.irods.irods4j.low_level.protocol.packing_instructions.SqlResult_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
 import org.sitenetsoft.quarkus.irods.client.codec.PiCodec;
 import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
 import org.sitenetsoft.quarkus.irods.client.connection.ConnectionInfo;
 import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
+import org.sitenetsoft.quarkus.irods.client.internal.GenQuery2;
 import org.sitenetsoft.quarkus.irods.client.internal.Keywords;
 import org.sitenetsoft.quarkus.irods.client.internal.Kvp;
+import org.sitenetsoft.quarkus.irods.client.internal.Listing;
 import org.sitenetsoft.quarkus.irods.client.io.DataObjectReader;
 import org.sitenetsoft.quarkus.irods.client.io.DataObjectWriter;
 import org.sitenetsoft.quarkus.irods.client.io.IrodsDataObjectStream;
 import org.sitenetsoft.quarkus.irods.client.io.ParallelWriter;
 import org.sitenetsoft.quarkus.irods.client.model.ChecksumOptions;
 import org.sitenetsoft.quarkus.irods.client.model.CopyOptions;
+import org.sitenetsoft.quarkus.irods.client.model.GenQuery2Result;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsDataObjectStat;
+import org.sitenetsoft.quarkus.irods.client.model.IrodsEntry;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsObjectType;
+import org.sitenetsoft.quarkus.irods.client.model.ListOptions;
 import org.sitenetsoft.quarkus.irods.client.model.OpenMode;
 import org.sitenetsoft.quarkus.irods.client.model.OpenOptions;
+import org.sitenetsoft.quarkus.irods.client.model.QueryOptions;
 import org.sitenetsoft.quarkus.irods.client.model.Range;
 import org.sitenetsoft.quarkus.irods.client.model.ReadOptions;
 import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
+import org.sitenetsoft.quarkus.irods.client.model.SpecificQueryResult;
 import org.sitenetsoft.quarkus.irods.client.model.TouchOptions;
 import org.sitenetsoft.quarkus.irods.client.model.WriteOptions;
 import org.sitenetsoft.quarkus.irods.client.model.WriteResult;
@@ -67,6 +79,9 @@ public final class IrodsClient implements AutoCloseable {
     private static final int DATA_OBJ_T = 1;
     private static final int COLL_OBJ_T = 2;
 
+    /** Rows per specific-query page; the server's own page limit (MAX_SQL_ROWS) is 256. */
+    private static final int SPECIFIC_QUERY_PAGE_ROWS = 256;
+
     private final IrodsClientOptions options;
     private final PiCodec codec = new PiCodec();
     private final IrodsConnector connector;
@@ -80,8 +95,9 @@ public final class IrodsClient implements AutoCloseable {
         this.connector = new IrodsConnector(vertx, options, codec, authenticator);
         this.pool = new IrodsPool(vertx, options.pool(),
                 () -> connector.connect().invoke(conn -> serverInfo = conn.info()),
-                // Task 12 replaces this: a cheap GenQuery2 request proving an idle connection still works.
-                conn -> Uni.createFrom().voidItem());
+                // A cheap catalog query proving an idle connection still works end to end.
+                conn -> GenQuery2.execute(conn, "select ZONE_NAME where ZONE_TYPE = 'local'", null)
+                        .replaceWithVoid());
     }
 
     /**
@@ -400,6 +416,122 @@ public final class IrodsClient implements AutoCloseable {
             return pool.withConnection(conn -> conn.request(ApiNumbers.RM_COLL, input, Buffer.buffer()))
                     .replaceWithVoid();
         });
+    }
+
+    /**
+     * Lists the entries of a collection: sub-collections first, then data objects, each group in
+     * path order. {@code opts.recursive} descends into every sub-collection. A data object with
+     * several replicas is one entry. The collection itself is not listed, and a collection that
+     * does not exist lists as empty. Paths are matched literally ({@code '}, {@code %}, {@code _},
+     * spaces and non-ASCII are ordinary characters); see {@link Listing}. Pages of {@code
+     * opts.pageSize} rows are read as the subscriber asks for items.
+     */
+    public Multi<IrodsEntry> list(String collection, ListOptions opts) {
+        return callMulti(() -> {
+            requirePath(collection);
+            return Listing.list(query -> runQuery(query, null), collection, opts);
+        });
+    }
+
+    // ---- Queries ------------------------------------------------------------------------------
+
+    /**
+     * Runs a GenQuery2 query (rcGenQuery2, API 10221) and returns its rows. No rows is an empty
+     * result, not an error. Values are strings, in select-list order. <b>Without LIMIT the
+     * server returns at most 256 rows and does not say it cut the result</b>; for more, add your
+     * own LIMIT or use {@link #queryStream}. Build conditions with {@link GenQuery2#literal} when
+     * they hold data you did not write yourself.
+     */
+    public Uni<GenQuery2Result> query(String genquery2, QueryOptions opts) {
+        return call(() -> {
+            if (genquery2 == null || genquery2.isBlank()) {
+                throw new IllegalArgumentException("query must not be blank");
+            }
+            return runQuery(genquery2, opts.zone()).map(GenQuery2Result::new);
+        });
+    }
+
+    /**
+     * Streams every row of a GenQuery2 query, {@code opts.pageSize} rows per request ({@code
+     * LIMIT n OFFSET k} is appended; a short page ends the stream). A page is requested only
+     * when the subscriber asks for a row beyond the previous one, and each page uses its own
+     * pooled connection. Give the query an ORDER BY so the pages line up. A query that already
+     * holds LIMIT or OFFSET fails with {@link IllegalArgumentException}.
+     */
+    public Multi<List<String>> queryStream(String genquery2, QueryOptions opts) {
+        return callMulti(() -> GenQuery2.stream(query -> runQuery(query, opts.zone()), genquery2, opts.pageSize()));
+    }
+
+    /**
+     * Runs a pre-defined specific query (rcSpecificQuery, API 722) by its alias, for example
+     * "ls", which lists the aliases. {@code args} fill its bind variables, at most 10. No rows
+     * is an empty result. Unknown aliases fail with CAT_UNKNOWN_SPECIFIC_QUERY. All pages the
+     * server offers are read and returned together.
+     */
+    public Uni<SpecificQueryResult> specificQuery(String alias, List<String> args) {
+        return call(() -> {
+            if (alias == null || alias.isBlank()) {
+                throw new IllegalArgumentException("alias must not be blank");
+            }
+            List<String> bind = args == null ? List.of() : args;
+            if (bind.size() > 10) {
+                throw new IllegalArgumentException("A specific query takes at most 10 arguments, got " + bind.size());
+            }
+            // Adapted from irods4j IRODSQuery.executeSpecificQueryImpl (BSD-3-Clause).
+            SpecificQueryInp_PI input = new SpecificQueryInp_PI();
+            input.sql = alias;
+            input.maxRows = SPECIFIC_QUERY_PAGE_ROWS;
+            input.KeyValPair_PI = new Kvp().build();
+            String[] slots = new String[10];
+            for (int i = 0; i < bind.size(); i++) {
+                slots[i] = bind.get(i);
+            }
+            input.arg1 = slots[0];
+            input.arg2 = slots[1];
+            input.arg3 = slots[2];
+            input.arg4 = slots[3];
+            input.arg5 = slots[4];
+            input.arg6 = slots[5];
+            input.arg7 = slots[6];
+            input.arg8 = slots[7];
+            input.arg9 = slots[8];
+            input.arg10 = slots[9];
+            return pool.withConnection(conn -> specificPages(conn, input, new ArrayList<>()))
+                    .map(SpecificQueryResult::new);
+        });
+    }
+
+    /** One GenQuery2 query on a pooled connection; the connection is released as soon as it answers. */
+    private Uni<List<List<String>>> runQuery(String query, String zone) {
+        return pool.withConnection(conn -> GenQuery2.execute(conn, query, zone));
+    }
+
+    /**
+     * Reads a specific query's pages into {@code rows}. The reply is column-major (one
+     * SqlResult_PI per column, each holding a value per row); {@code continueInx} above zero
+     * means more pages follow and goes back into the next request. "No rows" ends the loop.
+     */
+    private Uni<List<List<String>>> specificPages(IrodsConnection conn, SpecificQueryInp_PI input,
+            List<List<String>> rows) {
+        return conn.request(ApiNumbers.SPECIFIC_QUERY, input, Buffer.buffer())
+                .flatMap(reply -> {
+                    GenQueryOut_PI out = reply.body(GenQueryOut_PI.class);
+                    for (int r = 0; r < out.rowCnt; r++) {
+                        List<String> row = new ArrayList<>(out.attriCnt);
+                        for (int c = 0; c < out.attriCnt; c++) {
+                            SqlResult_PI column = out.SqlResult_PI.get(c);
+                            row.add(column.value.get(r));
+                        }
+                        rows.add(row);
+                    }
+                    if (out.continueInx > 0) {
+                        input.continueInx = out.continueInx;
+                        return specificPages(conn, input, rows);
+                    }
+                    return Uni.createFrom().item(rows);
+                })
+                .onFailure(e -> e instanceof IrodsException ie && "CAT_NO_ROWS_FOUND".equals(ie.codeName()))
+                .recoverWithItem(rows);
     }
 
     // ---- Escape hatch, state, lifecycle ---------------------------------------------------------

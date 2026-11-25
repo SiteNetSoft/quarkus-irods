@@ -18,15 +18,15 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
-import org.irods.irods4j.low_level.protocol.packing_instructions.Genquery2Input_PI;
-import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
 import org.sitenetsoft.quarkus.irods.client.io.FileRangeSource;
+import org.sitenetsoft.quarkus.irods.client.model.QueryOptions;
 import org.sitenetsoft.quarkus.irods.client.model.Range;
 import org.sitenetsoft.quarkus.irods.client.model.ReadOptions;
 import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
@@ -142,11 +142,13 @@ class IrodsClientParallelWriteTest {
     /** DATA_REPL_STATUS of every replica of {@code base/name}, as GenQuery2 JSON rows. */
     private String replicaStatus(String name) {
         String query = "SELECT DATA_REPL_STATUS WHERE COLL_NAME = '" + base + "' AND DATA_NAME = '" + name + "'";
-        return client.withConnection(conn -> {
-            Genquery2Input_PI input = new Genquery2Input_PI();
-            input.query_string = query;
-            return conn.request(ApiNumbers.GENQUERY2, input, Buffer.buffer())
-                    .map(reply -> reply.body(STR_PI.class).myStr);
+        // Rows as JSON text, e.g. [["1"],["0"]].
+        return client.query(query, QueryOptions.defaults()).map(result -> {
+            try {
+                return new ObjectMapper().writeValueAsString(result.rows());
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException(e);
+            }
         }).await().atMost(TIMEOUT);
     }
 

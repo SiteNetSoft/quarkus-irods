@@ -13,14 +13,14 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-import org.irods.irods4j.low_level.protocol.packing_instructions.Genquery2Input_PI;
-import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
+import org.sitenetsoft.quarkus.irods.client.model.QueryOptions;
 import org.sitenetsoft.quarkus.irods.client.model.ReadOptions;
 import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
 import org.sitenetsoft.quarkus.irods.client.model.WriteOptions;
@@ -117,11 +117,13 @@ class IrodsClientStreamingTest {
     /** DATA_REPL_STATUS of every replica of {@code base/name}, as GenQuery2 JSON rows. */
     private String replicaStatus(String name) {
         String query = "SELECT DATA_REPL_STATUS WHERE COLL_NAME = '" + base + "' AND DATA_NAME = '" + name + "'";
-        return client.withConnection(conn -> {
-            Genquery2Input_PI input = new Genquery2Input_PI();
-            input.query_string = query;
-            return conn.request(ApiNumbers.GENQUERY2, input, Buffer.buffer())
-                    .map(reply -> reply.body(STR_PI.class).myStr);
+        // Rows as JSON text, e.g. [["1"],["0"]].
+        return client.query(query, QueryOptions.defaults()).map(result -> {
+            try {
+                return new ObjectMapper().writeValueAsString(result.rows());
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException(e);
+            }
         }).await().atMost(TIMEOUT);
     }
 
@@ -291,17 +293,12 @@ class IrodsClientStreamingTest {
 
         byte[] back = readAll(path, new ReadOptions(0, -1, null, "altResc"));
         assertThat(new String(back, StandardCharsets.UTF_8)).isEqualTo("on altResc");
-        // Where the one replica lives, asked of GenQuery2 (10221) directly; typed queries come in
-        // Task 12. (A read naming a resource without a replica is no check: 4.3.5 then reads
-        // another replica instead of failing.)
-        String query = "SELECT RESC_NAME WHERE COLL_NAME = '" + base + "' AND DATA_NAME = 'alt.bin'";
-        String rows = client.withConnection(conn -> {
-            Genquery2Input_PI input = new Genquery2Input_PI();
-            input.query_string = query;
-            return conn.request(ApiNumbers.GENQUERY2, input, Buffer.buffer())
-                    .map(reply -> reply.body(STR_PI.class).myStr);
-        }).await().atMost(TIMEOUT);
-        assertThat(rows).isEqualTo("[[\"altResc\"]]");
+        // Where the one replica lives. (A read naming a resource without a replica is no check:
+        // 4.3.5 then reads another replica instead of failing.)
+        List<List<String>> rows = client.query(
+                "SELECT RESC_NAME WHERE COLL_NAME = '" + base + "' AND DATA_NAME = 'alt.bin'",
+                QueryOptions.defaults()).await().atMost(TIMEOUT).rows();
+        assertThat(rows).containsExactly(List.of("altResc"));
     }
 
     @Test

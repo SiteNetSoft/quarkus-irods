@@ -10,22 +10,19 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjInfo_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.ModDataObjMeta_PI;
-import org.irods.irods4j.low_level.protocol.packing_instructions.Genquery2Input_PI;
-import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
 import org.sitenetsoft.quarkus.irods.client.internal.Kvp;
 import org.sitenetsoft.quarkus.irods.client.model.ChecksumOptions;
 import org.sitenetsoft.quarkus.irods.client.model.CopyOptions;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsDataObjectStat;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsObjectType;
+import org.sitenetsoft.quarkus.irods.client.model.QueryOptions;
 import org.sitenetsoft.quarkus.irods.client.model.RemoveOptions;
 import org.sitenetsoft.quarkus.irods.client.model.TouchOptions;
 import org.sitenetsoft.quarkus.irods.client.model.WriteOptions;
@@ -178,20 +175,10 @@ class IrodsClientObjectsTest {
 
         client.replicate(a, "altResc").await().atMost(TIMEOUT);
 
-        // Typed queries arrive in Task 12: ask GenQuery2 (10221) directly. Reply: STR_PI holding JSON rows.
-        String query = "SELECT DATA_REPL_NUM WHERE COLL_NAME = '" + base + "' AND DATA_NAME = 'repl.txt'";
-        List<?> rows = client.withConnection(conn -> {
-            Genquery2Input_PI input = new Genquery2Input_PI();
-            input.query_string = query;
-            return conn.request(ApiNumbers.GENQUERY2, input, Buffer.buffer())
-                    .map(reply -> reply.body(STR_PI.class).myStr);
-        }).map(json -> {
-            try {
-                return new ObjectMapper().readValue(json, List.class);
-            } catch (Exception e) {
-                throw new IllegalStateException(e);
-            }
-        }).await().atMost(TIMEOUT);
+        // One row per replica.
+        List<?> rows = client.query(
+                "SELECT DATA_REPL_NUM WHERE COLL_NAME = '" + base + "' AND DATA_NAME = 'repl.txt'",
+                QueryOptions.defaults()).await().atMost(TIMEOUT).rows();
         assertThat(rows).hasSize(2);
     }
 
