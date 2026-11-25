@@ -69,17 +69,36 @@ class RealServerSmokeTest {
         }
     }
 
+    /** The TLS variant of the dev image: the handshake negotiates TLS and a native login works over it. */
+    @Test
+    void nativeLoginOverTls() {
+        IrodsClientOptions o = IrodsServerFixture.tlsOptions().build();
+        IrodsConnection conn = Handshake.connect(vertx, o, new PiCodec()).await().atMost(TIMEOUT);
+        try {
+            AuthFlow.authenticate(conn, AuthScheme.NATIVE, new Password("rods"), o).await().atMost(TIMEOUT);
+
+            assertThat(conn.info().secure()).isTrue();
+            assertThat(conn.info().loggedIn()).isTrue();
+        } finally {
+            conn.disconnect().await().atMost(TIMEOUT);
+        }
+    }
+
     /**
-     * The irods scheme exists from iRODS 5.1. The dev image has no TLS (negotiation is REFUSE),
-     * so the test sets allowInsecureIrodsScheme, but the 5.1.0 server still answers its very first
-     * request (server_prepare_auth_check) with SYS_NOT_ALLOWED (-169000): it refuses the scheme
-     * without TLS, whatever the client allows.
+     * The irods scheme exists from iRODS 5.1. Over plain TCP the 5.1.0 server refuses it with
+     * SYS_NOT_ALLOWED (-169000). Over TLS (the TLS variant of the dev image) the refusal is gone, but
+     * the login still fails with AUTHENTICATION_ERROR (-178000) "Authentication failed for user
+     * [rods#tempZone]", and so does the server's own iinit with irods_authentication_scheme=irods
+     * (same error, same log line), while native works. So the dev image's rods account, set up with
+     * a native password, does not authenticate through the irods scheme: not a client problem. Enable
+     * the test once the image provisions an irods-scheme password.
      */
     @Test
-    @Disabled("needs devservices TLS, see Task 21")
+    @Disabled("5.1.0 dev image: rods does not authenticate with the irods scheme even over TLS and even with"
+            + " the official iinit (AUTHENTICATION_ERROR -178000), see Task 21 report")
     @EnabledIf("irods51")
     void irodsSchemeOn51() {
-        IrodsClientOptions o = IrodsServerFixture.options().allowInsecureIrodsScheme(true).build();
+        IrodsClientOptions o = IrodsServerFixture.tlsOptions().build();
         IrodsConnection conn = Handshake.connect(vertx, o, new PiCodec()).await().atMost(TIMEOUT);
         try {
             AuthResult result = AuthFlow.authenticate(conn, AuthScheme.IRODS, new Password("rods"), o).await()

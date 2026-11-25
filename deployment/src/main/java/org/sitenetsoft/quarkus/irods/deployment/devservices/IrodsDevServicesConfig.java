@@ -55,4 +55,16 @@ public interface IrodsDevServicesConfig {
     /** Value of the {@code quarkus-dev-service-irods} label, used to find a shared container. */
     @WithDefault("irods")
     String serviceName();
+
+    /**
+     * Whether the server requires TLS. The Dev Service then generates a self-signed certificate for
+     * {@code localhost} in {@code <build dir>/irods-devservices/}, mounts it read-only into the
+     * container, registers the TLS registry configuration {@code irods-devservices} (the certificate
+     * is the only trust) and injects {@code quarkus.irods.tls-configuration-name=irods-devservices}
+     * and {@code quarkus.irods.negotiation=require}. Needs a dev image that honours
+     * {@code IRODS_TLS_CERT} and {@code IRODS_TLS_KEY} (the images of devservices-image/build.sh).
+     * The certificate is for development and tests only.
+     */
+    @WithDefault("false")
+    boolean tls();
 }

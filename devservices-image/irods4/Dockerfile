@@ -6,6 +6,9 @@
 # All-in-one iRODS 4.3.5 dev server: zone tempZone, admin rods/rods, resources demoResc and
 # altResc, client_server_policy CS_NEG_REFUSE (plain TCP only; in 4.3 that is acPreConnect
 # in the stock core.re). Development and tests only.
+#
+# Optional TLS: start with IRODS_TLS_CERT and IRODS_TLS_KEY (PEM files) and the server switches
+# to CS_NEG_REQUIRE with that certificate; see entrypoint.sh.
 FROM ubuntu:22.04
 
 SHELL [ "/bin/bash", "-c" ]
@@ -68,6 +71,13 @@ RUN apt-get update && \
     && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /tmp/*
+
+# Fixed, test-only DH parameters for the optional TLS mode: the standard group ffdhe2048 (RFC 7919),
+# converted to the PKCS#3 "DH PARAMETERS" PEM the server reads. (openssl dhparam -dsaparam writes
+# the X9.42 form, which the server rejects.) Public parameters, no secret; development and tests only.
+RUN openssl genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 | \
+    openssl dhparam -out /usr/local/share/irods-dev-dhparams.pem && \
+    head -1 /usr/local/share/irods-dev-dhparams.pem | grep -q 'BEGIN DH PARAMETERS'
 
 COPY unattended_install.json /
 COPY --chmod=755 entrypoint.sh /

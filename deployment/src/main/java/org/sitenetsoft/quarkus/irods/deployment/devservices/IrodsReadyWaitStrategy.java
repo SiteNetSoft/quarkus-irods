@@ -1,5 +1,6 @@
 package org.sitenetsoft.quarkus.irods.deployment.devservices;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
@@ -15,6 +16,7 @@ import org.testcontainers.containers.ContainerLaunchException;
 import org.testcontainers.containers.wait.strategy.AbstractWaitStrategy;
 
 import io.vertx.core.Vertx;
+import io.vertx.core.net.PemTrustOptions;
 
 /**
  * Declares the iRODS dev container ready in two steps.
@@ -45,29 +47,35 @@ final class IrodsReadyWaitStrategy extends AbstractWaitStrategy {
     private final String zone;
     private final String username;
     private final String password;
+    private final Path trustCert;
 
-    IrodsReadyWaitStrategy(String zone, String username, String password) {
+    /** @param trustCert the server certificate the probe trusts when the server requires TLS; null = plain TCP */
+    IrodsReadyWaitStrategy(String zone, String username, String password, Path trustCert) {
         this.zone = zone;
         this.username = username;
         this.password = password;
+        this.trustCert = trustCert;
     }
 
     @Override
     protected void waitUntilReady() {
         awaitReady(() -> waitStrategyTarget.execInContainer("test", "-f", MARKER).getExitCode() == 0,
                 waitStrategyTarget.getHost(), waitStrategyTarget.getMappedPort(IrodsContainer.IRODS_PORT), zone,
-                username, password, startupTimeout);
+                username, password, trustCert, startupTimeout);
     }
 
     /**
      * Waits until the marker exists, then until a native login works. Both steps share {@code timeout}.
      * Fails with {@link ContainerLaunchException}; the message never contains the password.
+     *
+     * @param trustCert the PEM certificate the server presents when it requires TLS (the probe then
+     *        negotiates TLS and trusts only that certificate); null = plain TCP
      */
     static void awaitReady(MarkerCheck marker, String host, int port, String zone, String username,
-            String password, Duration timeout) {
+            String password, Path trustCert, Duration timeout) {
         long deadline = System.nanoTime() + timeout.toNanos();
         awaitMarker(marker, deadline, timeout);
-        awaitLogin(host, port, zone, username, password, deadline, timeout);
+        awaitLogin(host, port, zone, username, password, trustCert, deadline, timeout);
     }
 
     /** Step 1: poll for the marker file inside the container. */
@@ -92,17 +100,25 @@ final class IrodsReadyWaitStrategy extends AbstractWaitStrategy {
 
     /** Step 2: handshake plus native login until one succeeds. */
     private static void awaitLogin(String host, int port, String zone, String username, String password,
-            long deadline, Duration timeout) {
+            Path trustCert, long deadline, Duration timeout) {
         Vertx vertx = Vertx.vertx();
         try {
-            // The dev image runs with client_server_policy CS_NEG_REFUSE, so plain TCP.
-            IrodsClientOptions o = IrodsClientOptions.builder()
+            IrodsClientOptions.Builder b = IrodsClientOptions.builder()
                     .host(host)
                     .port(port)
                     .zone(zone)
-                    .username(username)
-                    .negotiation(Negotiation.REFUSE)
-                    .build();
+                    .username(username);
+            if (trustCert == null) {
+                // The dev image runs with client_server_policy CS_NEG_REFUSE, so plain TCP.
+                b.negotiation(Negotiation.REFUSE);
+            } else {
+                // TLS image (CS_NEG_REQUIRE): trust only the generated certificate. The host name is
+                // not checked here; the pinned certificate already identifies the server.
+                b.negotiation(Negotiation.REQUIRE)
+                        .trustOptions(new PemTrustOptions().addCertPath(trustCert.toString()))
+                        .verifyHostname(false);
+            }
+            IrodsClientOptions o = b.build();
             Throwable last = null;
             while (System.nanoTime() < deadline) {
                 try {

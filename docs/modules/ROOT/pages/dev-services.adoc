@@ -7,7 +7,7 @@ In dev and test mode, when `quarkus.irods.host` is not set and a container runti
 
 == The image
 
-The Dev Service uses `{dev-image}:5.1.0` by default. It is an all-in-one image: iRODS and its PostgreSQL catalog in one container, zone `tempZone`, admin `rods` with password `rods`, resources `demoResc` and `altResc`, plain TCP only (`CS_NEG_REFUSE`). It is for development and tests, never production.
+The Dev Service uses `{dev-image}:5.1.0` by default. It is an all-in-one image: iRODS and its PostgreSQL catalog in one container, zone `tempZone`, admin `rods` with password `rods`, resources `demoResc` and `altResc`, plain TCP by default (`CS_NEG_REFUSE`), TLS on request (see below). It is for development and tests, never production.
 
 Until the image is published to the registry, build it locally. The Dev Service uses the local image and never pulls the default image name:
 
@@ -26,9 +26,19 @@ The Dev Service sets these for the application:
 
 * `quarkus.irods.host` and `quarkus.irods.port`: the container's address (a random free port unless `devservices.port` is set).
 * `quarkus.irods.zone`, `username`, `password`: from `quarkus.irods.devservices.*` (`tempZone`, `rods`, `rods`).
-* `quarkus.irods.negotiation=refuse`, with a warning in the log. The dev image has no TLS certificate, so a client with the default `require` could not connect. See xref:authentication.adoc[Authentication and TLS].
+* `quarkus.irods.negotiation=refuse`, with a warning in the log. By default the dev image serves plain TCP, so a client with the default `require` could not connect. See xref:authentication.adoc[Authentication and TLS]. With `devservices.tls=true` this is replaced, see below.
 
 Readiness is checked by a marker file written at the end of the image's first-boot setup and by a real login with the injected credentials, so the application starts only against a server that accepts it.
+
+== TLS
+
+With `quarkus.irods.devservices.tls=true` (default `false`) the Dev Service:
+
+* generates a self-signed RSA certificate for `localhost` (also valid for `127.0.0.1` and `::1`, ten years) in `<build dir>/irods-devservices/` (for Gradle `build/irods-devservices/`) and keeps it while the files exist; delete the directory for a new one,
+* mounts that directory read-only into the container and passes `IRODS_TLS_CERT` and `IRODS_TLS_KEY`. The image's entrypoint then sets the server to `CS_NEG_REQUIRE` with that certificate (both the 5.1.0 and the 4.3.5 image). Without these variables the image keeps `CS_NEG_REFUSE`,
+* registers the TLS registry configuration `irods-devservices` (the certificate is the only trust; host name checks are off because the certificate is pinned) and injects `quarkus.irods.tls-configuration-name=irods-devservices` and `quarkus.irods.negotiation=require`. The refuse warning is not logged. The readiness probe uses TLS too.
+
+The certificate and the image's Diffie-Hellman parameters (the standard `ffdhe2048` group) are for development and tests only. You must rebuild the images with `build.sh` once to get the TLS support. A TLS container and a plain one cannot share a label: give the TLS application its own `devservices.service-name` (or `shared=false`).
 
 == Sharing and reuse
 

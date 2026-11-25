@@ -1,10 +1,12 @@
 package org.sitenetsoft.quarkus.irods.deployment.devservices;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.OptionalInt;
 
 import org.testcontainers.DockerClientFactory;
+import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -27,8 +29,15 @@ final class IrodsContainer extends GenericContainer<IrodsContainer> implements S
     private final boolean useSharedNetwork;
     private final String hostName;
 
+    /** Where the TLS directory is mounted (read-only) in the container. */
+    static final String TLS_MOUNT = "/irods-tls";
+
+    /**
+     * @param tlsDir directory with the server certificate and key ({@link IrodsDevCertificate}) when
+     *        the server must require TLS; null = plain TCP
+     */
     IrodsContainer(String image, IrodsDevServicesConfig cfg, Duration startupTimeout, String defaultNetworkId,
-            boolean useSharedNetwork) {
+            boolean useSharedNetwork, Path tlsDir) {
         super(DockerImageName.parse(image));
         this.image = image;
         // The default image is not published: use the local one and never pull it.
@@ -44,7 +53,15 @@ final class IrodsContainer extends GenericContainer<IrodsContainer> implements S
             // "hostPort:containerPort"
             setPortBindings(List.of(fixed.getAsInt() + ":" + IRODS_PORT));
         }
-        waitingFor(new IrodsReadyWaitStrategy(cfg.zone(), cfg.username(), cfg.password())
+        if (tlsDir != null) {
+            // The image's entrypoint copies the pair to its own place and switches the server to
+            // CS_NEG_REQUIRE when it sees these two variables.
+            withFileSystemBind(tlsDir.toString(), TLS_MOUNT, BindMode.READ_ONLY);
+            withEnv("IRODS_TLS_CERT", TLS_MOUNT + "/" + IrodsDevCertificate.CERT_FILE);
+            withEnv("IRODS_TLS_KEY", TLS_MOUNT + "/" + IrodsDevCertificate.KEY_FILE);
+        }
+        Path trustCert = tlsDir == null ? null : tlsDir.resolve(IrodsDevCertificate.CERT_FILE);
+        waitingFor(new IrodsReadyWaitStrategy(cfg.zone(), cfg.username(), cfg.password(), trustCert)
                 .withStartupTimeout(startupTimeout));
     }
 

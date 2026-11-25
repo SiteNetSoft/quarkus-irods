@@ -1,5 +1,10 @@
 package org.sitenetsoft.quarkus.irods.client.testing;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.TimeUnit;
@@ -15,11 +20,14 @@ import org.sitenetsoft.quarkus.irods.client.auth.AuthFlow;
 import org.sitenetsoft.quarkus.irods.client.codec.PiCodec;
 import org.sitenetsoft.quarkus.irods.client.connection.Handshake;
 import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
+import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.DockerImageName;
 
 import io.vertx.core.Vertx;
+import io.vertx.core.net.PemTrustOptions;
+import io.vertx.core.net.SelfSignedCertificate;
 
 /**
  * JUnit extension behind {@link RealServer}: one iRODS dev container per test JVM, started by the
@@ -50,6 +58,11 @@ public final class IrodsServerFixture implements BeforeAllCallback {
     /** The one container of this JVM; null until the first {@link RealServer} class starts. */
     private static GenericContainer<?> container;
 
+    /** Second container of this JVM: the same image started with TLS; null until a test asks for it. */
+    private static GenericContainer<?> tlsContainer;
+    /** The certificate the TLS container presents; the client trusts exactly this one. */
+    private static Path tlsCert;
+
     @Override
     public void beforeAll(ExtensionContext context) {
         start();
@@ -57,7 +70,26 @@ public final class IrodsServerFixture implements BeforeAllCallback {
 
     /** Options for the container: mapped host and port, tempZone, rods, plain TCP. */
     public static IrodsClientOptions.Builder options() {
-        GenericContainer<?> c = running();
+        return plainOptions(running());
+    }
+
+    /**
+     * Options for the TLS variant: the same image started with IRODS_TLS_CERT/IRODS_TLS_KEY (server
+     * policy CS_NEG_REQUIRE). Starts that second container on first use. The client requires TLS and
+     * trusts only the generated certificate; the host name is not checked (the certificate is pinned).
+     */
+    public static synchronized IrodsClientOptions.Builder tlsOptions() {
+        running(); // @RealServer is still needed: it checks the images and the container runtime.
+        if (tlsContainer == null) {
+            startTls();
+        }
+        return plainOptions(tlsContainer)
+                .negotiation(Negotiation.REQUIRE)
+                .trustOptions(new PemTrustOptions().addCertPath(tlsCert.toString()))
+                .verifyHostname(false);
+    }
+
+    private static IrodsClientOptions.Builder plainOptions(GenericContainer<?> c) {
         return IrodsClientOptions.builder()
                 .host(c.getHost())
                 .port(c.getMappedPort(IRODS_PORT))
@@ -101,19 +133,13 @@ public final class IrodsServerFixture implements BeforeAllCallback {
         if (container != null) {
             return;
         }
-        GenericContainer<?> c = new GenericContainer<>(DockerImageName.parse(image()))
-                .withExposedPorts(IRODS_PORT)
-                // Local images only: they are built by devservices-image/build.sh, never pulled.
-                .withImagePullPolicy(name -> false)
-                // Only the final server: the temporary first-boot one never prints this line.
-                .waitingFor(Wait.forLogMessage(".*" + READY_LOG_LINE + ".*\\n", 1)
-                        .withStartupTimeout(READY_TIMEOUT));
+        GenericContainer<?> c = newContainer();
         c.start();
         // Ryuk (Testcontainers' reaper) is disabled under podman, so stop the container ourselves.
         Runtime.getRuntime().addShutdownHook(new Thread(c::stop, "irods-test-container-stop"));
         container = c;
         try {
-            awaitLogin();
+            awaitLogin(c, options().build());
         } catch (RuntimeException e) {
             container = null;
             c.stop();
@@ -121,11 +147,55 @@ public final class IrodsServerFixture implements BeforeAllCallback {
         }
     }
 
+    private static GenericContainer<?> newContainer() {
+        return new GenericContainer<>(DockerImageName.parse(image()))
+                .withExposedPorts(IRODS_PORT)
+                // Local images only: they are built by devservices-image/build.sh, never pulled.
+                .withImagePullPolicy(name -> false)
+                // Only the final server: the temporary first-boot one never prints this line.
+                .waitingFor(Wait.forLogMessage(".*" + READY_LOG_LINE + ".*\\n", 1)
+                        .withStartupTimeout(READY_TIMEOUT));
+    }
+
+    /** Starts the TLS container: certificate for localhost under build/, mounted read-only. */
+    private static void startTls() {
+        Path dir = Path.of("build", "irods-test-tls").toAbsolutePath();
+        SelfSignedCertificate cert = SelfSignedCertificate.create("localhost");
+        try {
+            Files.createDirectories(dir);
+            // Vert.x writes its files to the system temp dir: keep copies under build/ only.
+            tlsCert = Files.copy(Path.of(cert.certificatePath()), dir.resolve("server.crt"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Path key = Files.copy(Path.of(cert.privateKeyPath()), dir.resolve("server.key"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.setPosixFilePermissions(key, PosixFilePermissions.fromString("rw-------"));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        } finally {
+            cert.delete();
+        }
+        GenericContainer<?> c = newContainer()
+                .withFileSystemBind(dir.toString(), "/irods-tls", BindMode.READ_ONLY)
+                .withEnv("IRODS_TLS_CERT", "/irods-tls/server.crt")
+                .withEnv("IRODS_TLS_KEY", "/irods-tls/server.key");
+        c.start();
+        Runtime.getRuntime().addShutdownHook(new Thread(c::stop, "irods-test-tls-container-stop"));
+        tlsContainer = c;
+        try {
+            awaitLogin(c, plainOptions(c).negotiation(Negotiation.REQUIRE)
+                    .trustOptions(new PemTrustOptions().addCertPath(tlsCert.toString()))
+                    .verifyHostname(false).build());
+        } catch (RuntimeException e) {
+            tlsContainer = null;
+            c.stop();
+            throw e;
+        }
+    }
+
     /** Retries handshake plus native login every second until one succeeds or time runs out. */
-    private static void awaitLogin() {
+    private static void awaitLogin(GenericContainer<?> c, IrodsClientOptions o) {
         Vertx vertx = Vertx.vertx();
         try {
-            IrodsClientOptions o = options().build();
             Instant deadline = Instant.now().plus(READY_TIMEOUT);
             Throwable last = null;
             while (Instant.now().isBefore(deadline)) {
@@ -138,7 +208,7 @@ public final class IrodsServerFixture implements BeforeAllCallback {
                 sleep(RETRY_INTERVAL);
             }
             throw new IllegalStateException("iRODS in " + image() + " did not accept a native login within "
-                    + READY_TIMEOUT + "; container log:\n" + container.getLogs(), last);
+                    + READY_TIMEOUT + "; container log:\n" + c.getLogs(), last);
         } finally {
             vertx.close().toCompletionStage().toCompletableFuture().orTimeout(5, TimeUnit.SECONDS).join();
         }

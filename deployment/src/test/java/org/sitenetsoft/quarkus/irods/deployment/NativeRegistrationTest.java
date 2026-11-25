@@ -12,6 +12,7 @@ import io.quarkus.builder.BuildChainBuilder;
 import io.quarkus.builder.BuildContext;
 import io.quarkus.builder.BuildStep;
 import io.quarkus.builder.item.SimpleBuildItem;
+import io.quarkus.deployment.builditem.ExtensionSslNativeSupportBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.ServiceProviderBuildItem;
 import io.quarkus.test.QuarkusUnitTest;
@@ -31,6 +32,7 @@ class NativeRegistrationTest {
     // class: it hands its findings over through system properties (one entry per line).
     static final String REFLECTIVE_KEY = "irods.nativeRegistrationTest.reflective";
     static final String PROVIDERS_KEY = "irods.nativeRegistrationTest.providers";
+    static final String SSL_KEY = "irods.nativeRegistrationTest.ssl";
 
     @RegisterExtension
     static final QuarkusUnitTest app = new QuarkusUnitTest()
@@ -50,9 +52,13 @@ class NativeRegistrationTest {
                 System.setProperty(PROVIDERS_KEY, context.consumeMulti(ServiceProviderBuildItem.class).stream()
                         .map(ServiceProviderBuildItem::serviceDescriptorFile)
                         .collect(Collectors.joining("\n")));
+                System.setProperty(SSL_KEY, context.consumeMulti(ExtensionSslNativeSupportBuildItem.class).stream()
+                        .map(ExtensionSslNativeSupportBuildItem::getExtension)
+                        .collect(Collectors.joining("\n")));
                 context.produce(new Recorded());
             }
         }).consumes(ReflectiveClassBuildItem.class).consumes(ServiceProviderBuildItem.class)
+                .consumes(ExtensionSslNativeSupportBuildItem.class)
                 .produces(Recorded.class).build();
         chain.addFinal(Recorded.class);
     }
@@ -82,6 +88,12 @@ class NativeRegistrationTest {
     void errorCodeNamesCanBeFound() {
         assertThat(lines(REFLECTIVE_KEY)).anyMatch(l -> l.startsWith("true|")
                 && l.endsWith("|org.irods.irods4j.low_level.api.IRODSErrorCodes"));
+    }
+
+    /** TLS upgrade at run time: the native image must include SSL support. */
+    @Test
+    void sslSupportIsRequestedForNative() {
+        assertThat(lines(SSL_KEY)).contains("irods");
     }
 
     @Test

@@ -42,6 +42,42 @@ SQL
     mv "${unattended_install_file}" "${unattended_install_file}.processed"
 fi
 
+# Optional TLS (Dev Service devservices.tls=true): IRODS_TLS_CERT and IRODS_TLS_KEY name a PEM
+# certificate and key (mounted read-only by the Dev Service). Without them nothing below runs and the
+# server keeps CS_NEG_REFUSE (plain TCP). Development and tests only.
+if [ -n "${IRODS_TLS_CERT:-}" ] && [ -n "${IRODS_TLS_KEY:-}" ]; then
+    echo "Enabling TLS (CS_NEG_REQUIRE) with ${IRODS_TLS_CERT}"
+    tls_dir=/etc/irods/ssl
+    mkdir -p "${tls_dir}"
+    # The mount may be unreadable for the irods user (a key owned by the host user): copy as root.
+    cp "${IRODS_TLS_CERT}" "${tls_dir}/server.crt"
+    cp "${IRODS_TLS_KEY}" "${tls_dir}/server.key"
+    # Fixed, test-only Diffie-Hellman parameters made when the image was built (see Dockerfile).
+    cp /usr/local/share/irods-dev-dhparams.pem "${tls_dir}/dhparams.pem"
+    chown -R irods:irods "${tls_dir}"
+    chmod 600 "${tls_dir}/server.key"
+    # 4.3: the policy comes from acPreConnect in core.re (CS_NEG_REFUSE in the stock file); the
+    # server's certificate settings live in the service account's irods_environment.json (below).
+    sed -i 's/\(acPreConnect(\*OUT) *{ *\*OUT *= *"\)CS_NEG_REFUSE/\1CS_NEG_REQUIRE/' /etc/irods/core.re
+    # The client policy must match, or the server's own healthcheck (ils as irods) is refused.
+    python3 - "${tls_dir}" <<'PY'
+import json, sys
+tls = sys.argv[1]
+path = "/var/lib/irods/.irods/irods_environment.json"
+with open(path) as f:
+    env = json.load(f)
+env["irods_client_server_policy"] = "CS_NEG_REQUIRE"
+env["irods_ssl_ca_certificate_file"] = tls + "/server.crt"
+env["irods_ssl_verify_server"] = "cert"
+env["irods_ssl_certificate_chain_file"] = tls + "/server.crt"
+env["irods_ssl_certificate_key_file"] = tls + "/server.key"
+env["irods_ssl_dh_params_file"] = tls + "/dhparams.pem"
+with open(path, "w") as f:
+    json.dump(env, f, indent=4)
+PY
+    chown irods:irods /var/lib/irods/.irods/irods_environment.json
+fi
+
 # The HEALTHCHECK requires the marker; the log line is what IrodsServerFixture (and the Dev
 # Service) wait for. Both come right before exec, so they mean "the final server is starting".
 touch "${ready_marker}"

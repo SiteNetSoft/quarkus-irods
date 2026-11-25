@@ -87,6 +87,13 @@ The dev image has no TLS certificate and its server policy is `CS_NEG_REFUSE`. T
 iRODS Dev Service: client-server negotiation set to 'refuse' (dev/test only, the dev image has no TLS certificate)
 ----
 
+With `quarkus.irods.devservices.tls=true` the downgrade does not apply: see <<dev-service-tls>>.
+
 This applies to the Dev Service only. Pointing `quarkus.irods.host` at a real server turns the Dev Service off, and `negotiation` is back to `require`.
 
-Consequence for the schemes: with the dev image, `native` works. `pam-password` and `irods` need TLS, which the image cannot provide, so they cannot be exercised against the Dev Service unless you set the corresponding `allow-insecure-*` flag (the 5.1 server itself still refuses the `irods` scheme on plain TCP).
+Consequence for the schemes: on plain TCP, `native` works. `pam-password` and `irods` need TLS, so they cannot be exercised unless you set the corresponding `allow-insecure-*` flag (the 5.1 server itself still refuses the `irods` scheme on plain TCP).
+
+[#dev-service-tls]
+== The Dev Service with TLS
+
+`quarkus.irods.devservices.tls=true` starts the same image with a generated self-signed certificate (see xref:dev-services.adoc[Dev Services]). The server then requires TLS, the client uses `negotiation=require`, and no warning is logged. Over this connection the `pam-password` check for a secure connection passes (the image has no PAM configuration, so the login itself still fails). The `irods` scheme gets past the 5.1 server's plain-TCP refusal, but with the dev image it still fails with `AUTHENTICATION_ERROR` (-178000) for the `rods` user, as it does with the official `iinit` client; the image's `rods` account was set up with a native password. So `native` is the scheme to use against the Dev Service.
