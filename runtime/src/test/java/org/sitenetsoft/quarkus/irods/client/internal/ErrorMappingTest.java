@@ -1,0 +1,64 @@
+package org.sitenetsoft.quarkus.irods.client.internal;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+import org.sitenetsoft.quarkus.irods.client.IrodsAuthenticationException;
+import org.sitenetsoft.quarkus.irods.client.IrodsException;
+import org.sitenetsoft.quarkus.irods.client.IrodsNotFoundException;
+import org.sitenetsoft.quarkus.irods.client.IrodsPermissionException;
+
+class ErrorMappingTest {
+
+    @Test
+    void noRowsFoundIsNotFound() {
+        IrodsException e = ErrorMapping.toException(-808000, null);
+        assertThat(e).isInstanceOf(IrodsNotFoundException.class);
+        assertThat(e.codeName()).isEqualTo("CAT_NO_ROWS_FOUND");
+        assertThat(e.code()).isEqualTo(-808000);
+    }
+
+    @Test
+    void noAccessIsPermission() {
+        assertThat(ErrorMapping.toException(-818000, null)).isInstanceOf(IrodsPermissionException.class);
+    }
+
+    @Test
+    void authenticationCodes() {
+        for (int code : new int[] { -826000, -827000, -840000, -993000 }) {
+            assertThat(ErrorMapping.toException(code, null)).as("code %d", code)
+                    .isInstanceOf(IrodsAuthenticationException.class);
+        }
+    }
+
+    @Test
+    void notFoundCodes() {
+        for (int code : new int[] { -358000, -310000, -814000, -817000 }) {
+            assertThat(ErrorMapping.toException(code, null)).as("code %d", code)
+                    .isInstanceOf(IrodsNotFoundException.class);
+        }
+    }
+
+    @Test
+    void subErrnoKeepsFullCodeAndResolvesBaseName() {
+        IrodsException e = ErrorMapping.toException(-818002, null);
+        assertThat(e).isInstanceOf(IrodsPermissionException.class);
+        assertThat(e.codeName()).isEqualTo("CAT_NO_ACCESS_PERMISSION");
+        assertThat(e.code()).isEqualTo(-818002);
+    }
+
+    @Test
+    void unknownCodeIsPlainIrodsException() {
+        IrodsException e = ErrorMapping.toException(-999999000, null);
+        assertThat(e.getClass()).isEqualTo(IrodsException.class);
+        assertThat(e.codeName()).isEqualTo("UNKNOWN");
+    }
+
+    @Test
+    void connectionFatalCodes() {
+        assertThat(ErrorMapping.isConnectionFatal(-4000)).isTrue();
+        assertThat(ErrorMapping.isConnectionFatal(-116000)).isTrue();
+        assertThat(ErrorMapping.isConnectionFatal(-11000)).isTrue();
+        assertThat(ErrorMapping.isConnectionFatal(-808000)).isFalse();
+    }
+}
