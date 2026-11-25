@@ -18,6 +18,8 @@ Uni<GenQuery2Result> r = irods.query(
 
 === Putting data into a query
 
+NOTE: `GenQuery2` lives in `org.sitenetsoft.quarkus.irods.client.internal`. It is internal API: an escaping helper that may change without notice.
+
 Never concatenate untrusted text into a query. `GenQuery2.literal(String)` returns a quoted literal that the server reads back as exactly your string: single quotes are doubled and nothing else needs escaping (a backslash is an ordinary character). It refuses with `IllegalArgumentException` the characters a request cannot carry faithfully: NUL and the other control characters except tab and newline, DEL, the C1 controls, U+FFFE, U+FFFF and unpaired surrogates. The request is XML, which rewrites some of those on the way, and the server does not read them back, so they would silently match something else.
 
 In a `LIKE` pattern the database treats the backslash as the escape character, so `\%`, `\_` and `\\` stand for the literal characters. GenQuery2 has no `ESCAPE` clause.

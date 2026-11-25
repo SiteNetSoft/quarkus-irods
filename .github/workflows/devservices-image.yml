@@ -23,6 +23,8 @@ env:
 jobs:
   push:
     name: Push ${{ matrix.irods }}
+    # A manual dispatch from another branch must not overwrite the published tags.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
