@@ -2,9 +2,13 @@ package org.sitenetsoft.quarkus.irods.client.internal;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
+import org.irods.irods4j.low_level.api.IRODSErrorCodes;
+import org.sitenetsoft.quarkus.irods.client.IrodsException;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsEntry;
 import org.sitenetsoft.quarkus.irods.client.model.IrodsObjectType;
 import org.sitenetsoft.quarkus.irods.client.model.ListOptions;
@@ -33,8 +37,8 @@ public final class Listing {
     }
 
     /** Lists {@code collection}; {@code runPage} runs one complete GenQuery2 query. */
-    public static Multi<IrodsEntry> list(Function<String, Uni<List<List<String>>>> runPage, String collection,
-            ListOptions opts) {
+    public static Multi<IrodsEntry> list(Function<String, Uni<List<List<String>>>> runPage,
+            Supplier<Uni<IrodsObjectType>> typeOfPath, String collection, ListOptions opts) {
         if (opts.pageSize() < 1) {
             throw new IllegalArgumentException("pageSize must be at least 1: " + opts.pageSize());
         }
@@ -68,8 +72,22 @@ public final class Listing {
                     .filter(entry -> !entry.path().equals(previous.getAndSet(entry.path())));
         });
 
-        // The objects query starts only after the collections are done.
-        return Multi.createBy().concatenating().streams(collections, objects);
+        // The objects query starts only after the collections are done. An empty listing proves
+        // nothing (a typo and an empty collection look alike), so then ask what the path is.
+        return Multi.createFrom().deferred(() -> {
+            AtomicBoolean any = new AtomicBoolean();
+            return Multi.createBy().concatenating().streams(collections, objects)
+                    .invoke(entry -> any.set(true))
+                    .onCompletion().switchTo(() -> any.get() ? Multi.createFrom().<IrodsEntry>empty()
+                            : typeOfPath.get().onItem().transformToMulti(type -> {
+                                if (type == IrodsObjectType.COLLECTION) {
+                                    return Multi.createFrom().<IrodsEntry>empty();
+                                }
+                                return Multi.createFrom().<IrodsEntry>failure(new IrodsException(
+                                        IRODSErrorCodes.NOT_A_COLLECTION, "NOT_A_COLLECTION",
+                                        "Not a collection: " + collection, List.of()));
+                            }));
+        });
     }
 
     private static boolean isListedCollection(String name, String coll, String prefix, boolean recursive) {

@@ -3,7 +3,13 @@ package org.sitenetsoft.quarkus.irods.client.internal;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import org.junit.jupiter.api.Test;
+import org.sitenetsoft.quarkus.irods.client.IrodsException;
+
+import io.smallrye.mutiny.Uni;
 
 /**
  * The escaping rules pinned here were checked against real 5.1.0 and 4.3.5 servers
@@ -65,5 +71,51 @@ class GenQuery2Test {
         assertThat(GenQuery2.hasPagingClause("select DATA_NAME where DATA_NAME = 'it''s limit 3'")).isFalse();
         assertThat(GenQuery2.hasPagingClause("select DATA_NAME where DATA_NAME = 'x' limit 3")).isTrue();
         assertThat(GenQuery2.hasPagingClause("select DATA_NAME where DATA_NAME = 'x'")).isFalse();
+    }
+
+    @Test
+    void literalRejectsCharactersTheXmlTransportAlters() {
+        // The XML writer turns these into numeric references the server does not decode.
+        for (String bad : new String[] { "a\u007fb", "a\u0085b", "a\u009fb", "a\uFFFEb", "a\uFFFFb",
+                "a\uD800b", "a\uDC00b", "a\uD800" }) {
+            assertThatThrownBy(() -> GenQuery2.literal(bad)).as(bad).isInstanceOf(IllegalArgumentException.class);
+        }
+        // Valid pairs (outside the BMP) and ordinary non-ASCII pass.
+        assertThat(GenQuery2.literal("\uD83D\uDE00 \u00A0 \u00E9")).isEqualTo("'\uD83D\uDE00 \u00A0 \u00E9'");
+    }
+
+    @Test
+    void boundedQueryAppendsLimitOneBeyondTheMaximum() {
+        List<String> sent = new ArrayList<>();
+        var rows = GenQuery2.executeBounded(q -> {
+            sent.add(q);
+            return Uni.createFrom().item(List.of(List.of("a"), List.of("b")));
+        }, "select DATA_NAME", 2).await().indefinitely();
+        assertThat(rows).hasSize(2);
+        assertThat(sent).containsExactly("select DATA_NAME limit 3");
+    }
+
+    @Test
+    void boundedQueryFailsInsteadOfTruncating() {
+        assertThatThrownBy(() -> GenQuery2.executeBounded(
+                q -> Uni.createFrom().item(List.of(List.of("a"), List.of("b"), List.of("c"))),
+                "select DATA_NAME", 2).await().indefinitely())
+                .isInstanceOf(IrodsException.class).hasMessageContaining("more than 2 rows")
+                .hasMessageContaining("queryStream");
+    }
+
+    @Test
+    void boundedQueryLeavesAQueryWithItsOwnLimitAlone() {
+        List<String> sent = new ArrayList<>();
+        GenQuery2.executeBounded(q -> {
+            sent.add(q);
+            return Uni.createFrom().item(List.of(List.of("a"), List.of("b"), List.of("c")));
+        }, "select DATA_NAME limit 500", 2).await().indefinitely();
+        assertThat(sent).containsExactly("select DATA_NAME limit 500");
+    }
+
+    @Test
+    void maxIsTenThousand() {
+        assertThat(GenQuery2.MAX_QUERY_ROWS).isEqualTo(10000);
     }
 }

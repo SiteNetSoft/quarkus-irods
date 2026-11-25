@@ -421,15 +421,16 @@ public final class IrodsClient implements AutoCloseable {
     /**
      * Lists the entries of a collection: sub-collections first, then data objects, each group in
      * path order. {@code opts.recursive} descends into every sub-collection. A data object with
-     * several replicas is one entry. The collection itself is not listed, and a collection that
-     * does not exist lists as empty. Paths are matched literally ({@code '}, {@code %}, {@code _},
+     * several replicas is one entry. The collection itself is not listed. A path that does not exist
+     * fails with {@link IrodsNotFoundException}; a data object path fails with {@link
+     * IrodsException} NOT_A_COLLECTION; an existing empty collection lists as empty. Paths are matched literally ({@code '}, {@code %}, {@code _},
      * spaces and non-ASCII are ordinary characters); see {@link Listing}. Pages of {@code
      * opts.pageSize} rows are read as the subscriber asks for items.
      */
     public Multi<IrodsEntry> list(String collection, ListOptions opts) {
         return callMulti(() -> {
             requirePath(collection);
-            return Listing.list(query -> runQuery(query, null), collection, opts);
+            return Listing.list(query -> runQuery(query, null), () -> typeOf(collection), collection, opts);
         });
     }
 
@@ -437,17 +438,20 @@ public final class IrodsClient implements AutoCloseable {
 
     /**
      * Runs a GenQuery2 query (rcGenQuery2, API 10221) and returns its rows. No rows is an empty
-     * result, not an error. Values are strings, in select-list order. <b>Without LIMIT the
-     * server returns at most 256 rows and does not say it cut the result</b>; for more, add your
-     * own LIMIT or use {@link #queryStream}. Build conditions with {@link GenQuery2#literal} when
-     * they hold data you did not write yourself.
+     * result, not an error. Values are strings, in select-list order. At most {@value
+     * GenQuery2#MAX_QUERY_ROWS} rows: the client adds a LIMIT of one more to a query that has no
+     * paging clause (the server would otherwise cut at 256 rows without saying so) and fails with
+     * an {@link IrodsException} if more come back; use {@link #queryStream} for big results. A
+     * query with its own LIMIT or OFFSET runs as written. Build conditions with {@link
+     * GenQuery2#literal} when they hold data you did not write yourself.
      */
     public Uni<GenQuery2Result> query(String genquery2, QueryOptions opts) {
         return call(() -> {
             if (genquery2 == null || genquery2.isBlank()) {
                 throw new IllegalArgumentException("query must not be blank");
             }
-            return runQuery(genquery2, opts.zone()).map(GenQuery2Result::new);
+            return GenQuery2.executeBounded(q -> runQuery(q, opts.zone()), genquery2, GenQuery2.MAX_QUERY_ROWS)
+                    .map(GenQuery2Result::new);
         });
     }
 

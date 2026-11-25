@@ -8,6 +8,7 @@ import java.util.Optional;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
+import org.irods.irods4j.low_level.api.IRODSErrorCodes;
 import org.irods.irods4j.low_level.protocol.packing_instructions.Genquery2Input_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.STR_PI;
 import org.sitenetsoft.quarkus.irods.client.IrodsException;
@@ -56,8 +57,10 @@ public final class GenQuery2 {
      * A quoted GenQuery2 string literal that the server reads back as exactly {@code s}, whatever
      * {@code s} holds: single quotes are doubled, nothing else needs escaping. Characters the
      * request cannot carry safely are refused with {@link IllegalArgumentException} instead of
-     * guessed at: NUL and every other control character except tab and newline (the request is
-     * XML, which cannot hold most of them, and a carriage return would be normalised away).
+     * guessed at: NUL and every other control character except tab and newline, DEL and the C1
+     * controls, U+FFFE, U+FFFF and unpaired surrogates. The request is XML; the XML writer turns
+     * several of these into numeric references (a carriage return becomes {@code &#xd;}) and the
+     * server does not read them back, so they would silently match something else.
      */
     public static String literal(String s) {
         if (s == null) {
@@ -66,9 +69,14 @@ public final class GenQuery2 {
         StringBuilder out = new StringBuilder(s.length() + 2).append('\'');
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c < 0x20 && c != '\t' && c != '\n') {
+            if (isHighSurrogate(c) && i + 1 < s.length() && isLowSurrogate(s.charAt(i + 1))) {
+                // A valid pair is one character outside the BMP: fine, copy both halves.
+                out.append(c).append(s.charAt(++i));
+                continue;
+            }
+            if (!isSafe(c)) {
                 throw new IllegalArgumentException(
-                        "Control character U+%04X cannot be written into a GenQuery2 literal".formatted((int) c));
+                        "Character U+%04X cannot be written into a GenQuery2 literal".formatted((int) c));
             }
             if (c == '\'') {
                 out.append('\'');
@@ -76,6 +84,27 @@ public final class GenQuery2 {
             out.append(c);
         }
         return out.append('\'').toString();
+    }
+
+    /**
+     * False for characters the XML request would alter or cannot carry, so the server would not
+     * read back what was written: C0 controls except tab and newline (NUL, CR, ...), DEL and the
+     * C1 controls U+007F-U+009F, U+FFFE and U+FFFF, and unpaired surrogates (checked by the caller).
+     */
+    private static boolean isSafe(char c) {
+        if (c < 0x20) {
+            return c == '\t' || c == '\n';
+        }
+        return !(c >= 0x7F && c <= 0x9F) && c != 0xFFFE && c != 0xFFFF
+                && !isHighSurrogate(c) && !isLowSurrogate(c);
+    }
+
+    private static boolean isHighSurrogate(char c) {
+        return Character.isHighSurrogate(c);
+    }
+
+    private static boolean isLowSurrogate(char c) {
+        return Character.isLowSurrogate(c);
     }
 
     /**
@@ -107,6 +136,31 @@ public final class GenQuery2 {
         return collection.substring(0, end);
     }
 
+    /** Most rows {@link #executeBounded} returns; a larger result fails instead of being cut. */
+    public static final int MAX_QUERY_ROWS = 10000;
+
+    /**
+     * Runs a query that has no LIMIT of its own so that a result is never silently cut: the server
+     * would stop at 256 rows without saying so. {@code limit max+1} is appended; if more than
+     * {@code max} rows come back the result fails with an {@link IrodsException}. A query that
+     * already has LIMIT or OFFSET runs as written.
+     *
+     * @param runQuery runs one complete query
+     */
+    public static Uni<List<List<String>>> executeBounded(Function<String, Uni<List<List<String>>>> runQuery,
+            String query, int max) {
+        if (hasPagingClause(query)) {
+            return runQuery.apply(query);
+        }
+        return runQuery.apply(query + " limit " + (max + 1)).map(rows -> {
+            if (rows.size() > max) {
+                throw new IrodsException(IRODSErrorCodes.SYS_INVALID_INPUT_PARAM, "SYS_INVALID_INPUT_PARAM",
+                        "The query returned more than " + max + " rows; use queryStream", List.of());
+            }
+            return rows;
+        });
+    }
+
     /** True if the query has a LIMIT or OFFSET keyword outside its string literals, in any case. */
     public static boolean hasPagingClause(String query) {
         return PAGING_KEYWORD.matcher(STRING_LITERAL.matcher(query).replaceAll("''")).find();
@@ -114,8 +168,8 @@ public final class GenQuery2 {
 
     /**
      * Runs one query on {@code conn} and returns its rows. {@code zone} null or blank means the
-     * connected server's zone. No rows is an empty list. Note: a query without LIMIT is capped
-     * by the server at 256 rows, silently; use {@link #stream} to read everything.
+     * connected server's zone. No rows is an empty list. A query without LIMIT is capped
+     * by the server at 256 rows, silently; {@link #executeBounded} and {@link #stream} avoid that.
      */
     public static Uni<List<List<String>>> execute(IrodsConnection conn, String query, String zone) {
         Genquery2Input_PI input = new Genquery2Input_PI();

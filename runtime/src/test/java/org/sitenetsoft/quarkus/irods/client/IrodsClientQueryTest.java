@@ -170,6 +170,32 @@ class IrodsClientQueryTest {
     }
 
     @Test
+    void listOfAMissingCollectionFailsNotFound() {
+        assertThatThrownBy(() -> client.list(base + "/typo", ListOptions.defaults()).collect().asList()
+                .await().atMost(TIMEOUT)).isInstanceOf(IrodsNotFoundException.class);
+    }
+
+    @Test
+    void listOfADataObjectFailsNotACollection() {
+        put(base + "/file.txt", "x");
+        assertThatThrownBy(() -> client.list(base + "/file.txt", ListOptions.defaults()).collect().asList()
+                .await().atMost(TIMEOUT)).isInstanceOf(IrodsException.class)
+                .isNotInstanceOf(IrodsNotFoundException.class)
+                .satisfies(e -> assertThat(((IrodsException) e).codeName()).isEqualTo("NOT_A_COLLECTION"));
+    }
+
+    @Test
+    void queryWithMoreRowsThanTheServerDefaultCapIsNotTruncated() {
+        List<Uni<Void>> creates = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            creates.add(client.createCollection(base + "/c" + i, false));
+        }
+        Uni.join().all(creates).andFailFast().await().atMost(TIMEOUT);
+        // No LIMIT: the server alone would stop at 256 without a word.
+        assertThat(rows("select COLL_NAME where COLL_PARENT_NAME = " + GenQuery2.literal(base))).hasSize(300);
+    }
+
+    @Test
     void listReplicatedObjectOnce() {
         put(base + "/r.txt", "replicated");
         client.replicate(base + "/r.txt", "altResc").await().atMost(TIMEOUT);
@@ -222,8 +248,9 @@ class IrodsClientQueryTest {
         assertThat(rows("select COLL_NAME where COLL_NAME = " + GenQuery2.literal("/x' or 1=1 or COLL_NAME = '")))
                 .isEmpty();
         assertThat(rows("select COLL_NAME where COLL_NAME = " + GenQuery2.literal(base + "/a\\"))).isEmpty();
-        // Listing it as a collection does not leak the siblings.
-        assertThat(paths(client.list("/x' or 1=1 or COLL_NAME = '", ListOptions.defaults()))).isEmpty();
+        // Listing it as a collection does not leak the siblings: it simply does not exist.
+        assertThatThrownBy(() -> paths(client.list("/x' or 1=1 or COLL_NAME = '", ListOptions.defaults())))
+                .isInstanceOf(IrodsNotFoundException.class);
     }
 
     @Test
