@@ -197,6 +197,32 @@ class IrodsPoolTest {
     }
 
     @Test
+    void cancelledBeforeParkedLeaksNothing() throws Exception {
+        pool(maxSize(1));
+        // Mutiny hands the subscription downstream before the emitter callback (which parks the
+        // lease) runs, so a cancel inside onSubscribe arrives before the lease is in the queue.
+        for (int i = 0; i < 3; i++) {
+            pool.acquire().onSubscription().invoke(s -> s.cancel()).subscribe().with(x -> {
+                throw new AssertionError("cancelled acquire must not be served");
+            }, t -> {
+            });
+            pool.withConnection(c -> Uni.createFrom().item(1)).onSubscription().invoke(s -> s.cancel())
+                    .subscribe().with(x -> {
+                    }, t -> {
+                    });
+        }
+        Thread.sleep(100); // let the posted park tasks run
+
+        assertThat(pool.stats().waiters()).isZero();
+        assertThat(pool.stats().active()).isZero();
+        assertThat(connects).hasValue(0); // nothing was served
+        // The only slot is still free.
+        PooledConnection a = await(pool.acquire());
+        a.release();
+        eventually(() -> pool.stats().active() == 0 && pool.stats().idle() == 1);
+    }
+
+    @Test
     void noBusySpin() throws Exception {
         assertThat(ManagementFactory.getThreadMXBean().isThreadCpuTimeSupported()).isTrue();
         pool(maxSize(1));

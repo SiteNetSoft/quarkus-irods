@@ -18,7 +18,6 @@ import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.subscription.UniEmitter;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
-import io.vertx.core.impl.VertxInternal;
 
 /**
  * A bounded pool of iRODS connections that never blocks and never spins.
@@ -92,10 +91,8 @@ public final class IrodsPool {
         this.options = options;
         this.connector = connector;
         this.validator = validator;
-        // A context of our own rather than vertx.getOrCreateContext(): called from an event loop
-        // (e.g. during a request) that would return the caller's context, and the pool would
-        // live on whatever context happened to create it.
-        this.context = ((VertxInternal) vertx).createEventLoopContext();
+        // A context of our own rather than whatever context happened to create the pool.
+        this.context = EventLoops.newContext(vertx);
         long period = Math.max(1, Math.min(options.idleTimeout().toMillis(), MAX_REAPER_PERIOD.toMillis()));
         this.reaperTimer = vertx.setPeriodic(period, id -> onContext(this::reap));
     }
@@ -195,7 +192,8 @@ public final class IrodsPool {
         // ---- touched only on context ----
         UniEmitter<? super List<Entry>> emitter;
         LeaseState state = LeaseState.QUEUED;
-        long timer;
+        /** The acquire-timeout timer; -1 until armed (Vert.x timer ids start at 0). */
+        long timer = -1;
         /** The subscriber went away while the connections were being prepared. */
         boolean cancelled;
         /** The connections handed out (state SERVED). */
@@ -222,6 +220,11 @@ public final class IrodsPool {
     private Uni<List<Entry>> park(Lease lease) {
         return Uni.createFrom().emitter(emitter -> onContext(() -> {
             lease.emitter = emitter;
+            // Mutiny passes the subscription downstream before running this callback, so the
+            // subscriber may already have cancelled and endLease may have ended the lease.
+            if (lease.state != LeaseState.QUEUED) {
+                return;
+            }
             if (closed) {
                 lease.state = LeaseState.ENDED;
                 emitter.fail(closedError());
@@ -242,8 +245,12 @@ public final class IrodsPool {
         onContext(() -> {
             switch (lease.state) {
                 case QUEUED -> {
+                    // Possibly not parked yet (cancelled before park ran): then there is nothing
+                    // in the queue and no timer, and park will see ENDED and do nothing.
                     waiters.remove(lease);
-                    vertx.cancelTimer(lease.timer);
+                    if (lease.timer >= 0) {
+                        vertx.cancelTimer(lease.timer);
+                    }
                     lease.state = LeaseState.ENDED;
                 }
                 // prepared() sees the flag and puts the connections back.

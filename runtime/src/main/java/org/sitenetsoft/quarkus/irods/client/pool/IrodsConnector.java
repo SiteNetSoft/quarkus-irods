@@ -15,7 +15,6 @@ import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
 import io.smallrye.mutiny.Uni;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
-import io.vertx.core.impl.VertxInternal;
 import io.vertx.core.net.NetClient;
 
 /**
@@ -86,22 +85,14 @@ public final class IrodsConnector {
      * connection is disconnected before the failure is passed on, so it is never left open.
      */
     private Uni<IrodsConnection> open(Function<IrodsConnection, Uni<AuthResult>> login) {
-        return Handshake.connect(netClient, options, codec, newEventLoopContext())
+        // A fresh event-loop context per connection, so connections spread over the event loops
+        // (parallel transfers use several at once).
+        return Handshake.connect(netClient, options, codec, EventLoops.newContext(vertx))
                 .flatMap(conn -> Uni.createFrom().deferred(() -> login.apply(conn))
                         .invoke(result -> result.derived().ifPresent(d -> derived = d))
                         .replaceWith(conn)
                         .onFailure().call(error -> conn.disconnect())
                         // Cancelled during login (e.g. the pool closed): nobody gets this connection.
                         .onCancellation().invoke(conn::markBroken));
-    }
-
-    /**
-     * A fresh event-loop context per connection, so connections spread over Vert.x's event
-     * loops (parallel transfers use several at once) instead of all landing on the caller's
-     * context. Vert.x 4 has no public API for this; {@code getOrCreateContext()} would return the
-     * caller's context when called from an event loop.
-     */
-    private Context newEventLoopContext() {
-        return ((VertxInternal) vertx).createEventLoopContext();
     }
 }
