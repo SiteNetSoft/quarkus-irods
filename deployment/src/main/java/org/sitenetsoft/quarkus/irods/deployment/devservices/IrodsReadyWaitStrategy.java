@@ -26,6 +26,7 @@ import io.vertx.core.Vertx;
  * <li>A handshake plus a native login must succeed. It is retried every second.</li>
  * </ol>
  * Both steps share one startup timeout (180 s by default).
+ * The probe is static ({@link #awaitReady}) so the Dev Service can also run it against a reused container.
  */
 final class IrodsReadyWaitStrategy extends AbstractWaitStrategy {
 
@@ -34,6 +35,12 @@ final class IrodsReadyWaitStrategy extends AbstractWaitStrategy {
 
     private static final Duration RETRY_INTERVAL = Duration.ofSeconds(1);
     private static final Duration ATTEMPT_TIMEOUT = Duration.ofSeconds(10);
+
+    /** Tells whether the marker file exists in a container. Throws if the container cannot be asked yet. */
+    @FunctionalInterface
+    interface MarkerCheck {
+        boolean markerExists() throws Exception;
+    }
 
     private final String zone;
     private final String username;
@@ -47,38 +54,51 @@ final class IrodsReadyWaitStrategy extends AbstractWaitStrategy {
 
     @Override
     protected void waitUntilReady() {
-        long deadline = System.nanoTime() + startupTimeout.toNanos();
-        awaitMarker(deadline);
-        awaitLogin(deadline);
+        awaitReady(() -> waitStrategyTarget.execInContainer("test", "-f", MARKER).getExitCode() == 0,
+                waitStrategyTarget.getHost(), waitStrategyTarget.getMappedPort(IrodsContainer.IRODS_PORT), zone,
+                username, password, startupTimeout);
+    }
+
+    /**
+     * Waits until the marker exists, then until a native login works. Both steps share {@code timeout}.
+     * Fails with {@link ContainerLaunchException}; the message never contains the password.
+     */
+    static void awaitReady(MarkerCheck marker, String host, int port, String zone, String username,
+            String password, Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        awaitMarker(marker, deadline, timeout);
+        awaitLogin(host, port, zone, username, password, deadline, timeout);
     }
 
     /** Step 1: poll for the marker file inside the container. */
-    private void awaitMarker(long deadline) {
+    private static void awaitMarker(MarkerCheck marker, long deadline, Duration timeout) {
+        Exception last = null;
         while (System.nanoTime() < deadline) {
             try {
-                if (waitStrategyTarget.execInContainer("test", "-f", MARKER).getExitCode() == 0) {
+                if (marker.markerExists()) {
                     return;
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ContainerLaunchException("Interrupted while waiting for iRODS", e);
             } catch (Exception e) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                    throw new ContainerLaunchException("Interrupted while waiting for iRODS", e);
-                }
-                // The container may not accept exec yet: try again.
+                // The container may not accept exec yet: remember why and try again.
+                last = e;
             }
             sleep();
         }
-        throw new ContainerLaunchException("iRODS did not start its final server within " + startupTimeout);
+        throw new ContainerLaunchException("iRODS did not start its final server within " + timeout, last);
     }
 
     /** Step 2: handshake plus native login until one succeeds. */
-    private void awaitLogin(long deadline) {
+    private static void awaitLogin(String host, int port, String zone, String username, String password,
+            long deadline, Duration timeout) {
         Vertx vertx = Vertx.vertx();
         try {
             // The dev image runs with client_server_policy CS_NEG_REFUSE, so plain TCP.
             IrodsClientOptions o = IrodsClientOptions.builder()
-                    .host(waitStrategyTarget.getHost())
-                    .port(waitStrategyTarget.getMappedPort(IrodsContainer.IRODS_PORT))
+                    .host(host)
+                    .port(port)
                     .zone(zone)
                     .username(username)
                     .negotiation(Negotiation.REFUSE)
@@ -86,7 +106,7 @@ final class IrodsReadyWaitStrategy extends AbstractWaitStrategy {
             Throwable last = null;
             while (System.nanoTime() < deadline) {
                 try {
-                    login(vertx, o);
+                    login(vertx, o, password);
                     return;
                 } catch (RuntimeException e) {
                     last = e;
@@ -95,13 +115,13 @@ final class IrodsReadyWaitStrategy extends AbstractWaitStrategy {
             }
             // The message names the zone and user only, never the password.
             throw new ContainerLaunchException("iRODS did not accept a native login for " + username + "#" + zone
-                    + " within " + startupTimeout, last);
+                    + " within " + timeout, last);
         } finally {
             vertx.close().toCompletionStage().toCompletableFuture().orTimeout(5, TimeUnit.SECONDS).join();
         }
     }
 
-    private void login(Vertx vertx, IrodsClientOptions o) {
+    private static void login(Vertx vertx, IrodsClientOptions o, String password) {
         IrodsConnection conn = Handshake.connect(vertx, o, new PiCodec()).await().atMost(ATTEMPT_TIMEOUT);
         try {
             AuthFlow.authenticate(conn, AuthScheme.NATIVE, new IrodsCredentials.Password(password), o)

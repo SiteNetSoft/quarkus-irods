@@ -5,10 +5,16 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 import org.jboss.logging.Logger;
 import org.sitenetsoft.quarkus.irods.deployment.IrodsBuildTimeConfig;
+import org.testcontainers.DockerClientFactory;
+
+import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.async.ResultCallback;
 
 import io.quarkus.deployment.IsDevServicesSupportedByLaunchMode;
 import io.quarkus.deployment.annotations.BuildProducer;
@@ -46,6 +52,11 @@ public class DevServicesIrodsProcessor {
     static final String NEGOTIATION_WARNING = "iRODS Dev Service: client-server negotiation set to 'refuse'"
             + " (dev/test only, the dev image has no TLS certificate)";
 
+    private static final Duration REUSE_CHECK_TIMEOUT = Duration.ofSeconds(30);
+
+    /** Containers whose negotiation warning was logged in this JVM. */
+    private static final Set<String> WARNED = ConcurrentHashMap.newKeySet();
+
     private static final Duration DEFAULT_STARTUP_TIMEOUT = Duration.ofSeconds(180);
 
     private static final ContainerLocator LOCATOR = ContainerLocator.locateContainerWithLabels(
@@ -79,6 +90,7 @@ public class DevServicesIrodsProcessor {
         Optional<ContainerAddress> shared = LOCATOR.locateContainer(cfg.serviceName(), cfg.shared(), mode);
         if (shared.isPresent()) {
             ContainerAddress a = shared.get();
+            checkReused(a, cfg);
             logTarget(a.getHost(), a.getPort(), cfg.zone());
             Map<String, String> conf = new HashMap<>();
             conf.put(HOST, a.getHost());
@@ -87,7 +99,7 @@ public class DevServicesIrodsProcessor {
             conf.put(USERNAME, cfg.username());
             conf.put(PASSWORD, cfg.password());
             conf.put(NEGOTIATION, "refuse");
-            LOG.warn(NEGOTIATION_WARNING);
+            warnNegotiationOnce(a.getId());
             result.produce(DevServicesResultBuildItem.discovered().feature(FEATURE).containerId(a.getId())
                     .config(conf).build());
             return;
@@ -111,10 +123,49 @@ public class DevServicesIrodsProcessor {
                 // Runs once per start of the container. Host, port and zone only: the password stays out of the log.
                 .postStartHook(c -> {
                     logTarget(c.appHost(), c.appPort(), cfg.zone());
-                    LOG.warn(NEGOTIATION_WARNING);
+                    warnNegotiationOnce(c.getContainerId());
                 })
                 .configProvider(provided)
                 .build());
+    }
+
+    /**
+     * A dev-mode live reload finds its own container again through the label, so the warning is
+     * logged once per container per JVM, not once per build.
+     */
+    private static void warnNegotiationOnce(String containerId) {
+        if (WARNED.add(containerId)) {
+            LOG.warn(NEGOTIATION_WARNING);
+        }
+    }
+
+    /**
+     * A reused container may still be in its first-boot setup, or belong to another application with
+     * other credentials. Check the marker and a login with the configured credentials (30 s at most)
+     * and fail clearly instead of injecting settings that do not work.
+     */
+    private static void checkReused(ContainerAddress a, IrodsDevServicesConfig cfg) {
+        IrodsReadyWaitStrategy.MarkerCheck marker = () -> markerExists(a.getId());
+        try {
+            IrodsReadyWaitStrategy.awaitReady(marker, a.getHost(), a.getPort(), cfg.zone(), cfg.username(),
+                    cfg.password(), REUSE_CHECK_TIMEOUT);
+        } catch (RuntimeException e) {
+            // No password in the message.
+            throw new IllegalStateException("The shared iRODS container " + a.getId() + " (label "
+                    + IrodsContainer.DEV_SERVICE_LABEL + "=" + cfg.serviceName() + ") is not ready or does not"
+                    + " accept the login " + cfg.username() + "#" + cfg.zone() + ". Stop it, or set a different"
+                    + " quarkus.irods.devservices.service-name (or shared=false).", e);
+        }
+    }
+
+    /** Runs {@code test -f <marker>} in the container through the container engine API. */
+    private static boolean markerExists(String containerId) throws Exception {
+        DockerClient docker = DockerClientFactory.instance().client();
+        String exec = docker.execCreateCmd(containerId)
+                .withCmd("test", "-f", IrodsReadyWaitStrategy.MARKER).exec().getId();
+        docker.execStartCmd(exec).exec(new ResultCallback.Adapter<>()).awaitCompletion();
+        Long code = docker.inspectExecCmd(exec).exec().getExitCodeLong();
+        return code != null && code == 0;
     }
 
     private static void logTarget(String host, int port, String zone) {
