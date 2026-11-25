@@ -1,0 +1,66 @@
+= Transfers
+:description: Streaming reads and writes, why write never goes parallel by itself, the explicit writeParallel, and how to choose chunk size and stream count.
+
+include::./includes/attributes.adoc[]
+
+== Reading
+
+[source,java]
+----
+Multi<Buffer> chunks = irods.read(path, ReadOptions.defaults());
+----
+
+`read` uses one connection, opens the replica, and requests the next chunk of `chunk-size` bytes only when the subscriber has asked for it, so a slow consumer slows the transfer instead of filling memory. It completes without items for an empty object. Cancelling the subscription closes the replica and releases the connection. A missing object fails with `IrodsNotFoundException`.
+
+`ReadOptions(offset, length, replicaNumber, resource)` selects a byte range (`length = -1` means to the end) and a replica. Reads are always one stream: there is no parallel read.
+
+The blocking view returns an `InputStream` with two chunks buffered ahead. Close it, also when you stop early.
+
+== Writing
+
+[source,java]
+----
+Uni<WriteResult> result = irods.write(path, data, WriteOptions.defaults());
+----
+
+`write` uses one connection. Incoming buffers are gathered into chunks of `chunk-size` bytes, one write request each, and the next buffer is requested only when the previous request is done. An empty `Multi` creates (or empties) the object. `WriteOptions` selects append mode, the target resource and whether the server computes a checksum when the write is closed.
+
+=== Why `write` never goes parallel by itself
+
+A `Multi<Buffer>` is a one-shot sequence with no length and no way to seek: it cannot be cut into byte ranges and handed to several connections. Making `write` guess would either buffer the whole sequence in memory or silently change the ordering of your data. So `write` is always one stream, and parallelism is a separate, explicit call whose input can be split.
+
+=== `writeParallel`
+
+[source,java]
+----
+long size = Files.size(file);
+irods.writeParallel(path, size,
+        FileRangeSource.of(vertx, file),
+        4, WriteOptions.defaults());
+----
+
+You give the total `size` and a function that returns the bytes of one `Range(offset, length)`. The extension cuts the object into contiguous ranges, one per stream (the last takes the remainder), and asks the function once per range.
+
+* The function must emit exactly the range's length. A source that delivers fewer or more bytes fails the write.
+* The stream count is the `streams` argument, or `quarkus.irods.transfer.parallel-streams` (default 4) in the overload without one. It must be between 1 and `pool.max-size - 1`; one connection stays free for other work. Anything else fails with `IllegalArgumentException` before any I/O.
+* Fewer streams are used when ranges would be empty. `size = 0` creates an empty object without calling the function.
+* Append mode is not supported.
+* `FileRangeSource.of(vertx, file)` is a ready-made function that serves ranges of a local file.
+
+All streams run on pool connections, and `writeParallel` takes them all-or-nothing, so two concurrent parallel writes on a small pool wait for each other instead of deadlocking each other.
+
+=== Failure and cancellation
+
+A failed or cancelled write drops its connection without sending `REPLICA_CLOSE`. The server then marks the replica stale (not good) and unlocks it itself, asynchronously. The object is therefore not good, but it can be overwritten or removed. Because the unlock is asynchronous, an immediate retry of the same path may briefly fail with `HIERARCHY_ERROR`; wait a moment and retry.
+
+For `writeParallel`, if any range fails the whole write fails with that error, every stream's connection is dropped the same way, and all connections are released.
+
+== Choosing chunk size and stream count
+
+`quarkus.irods.transfer.chunk-size` (default `4M`) is the size of one request and also the amount held in memory per active stream.
+
+* Larger chunks mean fewer round trips, which helps on high-latency links, at the cost of memory (about one chunk per stream, plus the one being sent).
+* Smaller chunks reduce memory and improve fairness between concurrent transfers, but each chunk costs a request/reply round trip, because the iRODS protocol has no pipelining on one connection.
+* Raise the chunk size before adding streams when a single stream is latency-bound; add streams when the server and network have bandwidth to spare and the object is large. Four streams (the default) is a reasonable start; beyond the number of parallel disks or network paths on the server side more streams rarely help.
+* Streams are bounded by `pool.max-size - 1`. If your application also does many other calls at once, raise `pool.max-size` rather than starving them.
+* Measure on your own server. Resource type, catalog latency and the network dominate.

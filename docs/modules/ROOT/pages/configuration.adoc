@@ -1,0 +1,227 @@
+= Configuration Reference
+:description: Every quarkus.irods.* property: build-time and run-time keys, defaults and what they do.
+
+include::./includes/attributes.adoc[]
+
+All properties are under the `quarkus.irods` prefix. Enum values are written in kebab case (`pam-password`, `dont-care`); the underscore form (`pam_password`) is accepted too. Durations use the usual Quarkus forms (`30s`, `5m`).
+
+NOTE: This table is written by hand from `IrodsConfig`, `IrodsBuildTimeConfig` and `IrodsDevServicesConfig`. The Gradle extension plugin does not generate Quarkus's configuration documentation, so there is no generated file to include. When a property is added, add it here.
+
+== Connection and identity
+
+[cols="3,1,1,3"]
+|===
+| Property | Type | Default | Description
+
+| `quarkus.irods.host`
+| `String`
+| `localhost`
+| iRODS server host. When unset in dev and test mode, the Dev Service starts a server (see xref:dev-services.adoc[Dev Services]).
+
+| `quarkus.irods.port`
+| `int`
+| `1247`
+| iRODS server port.
+
+| `quarkus.irods.zone`
+| `String`
+| none
+| The client user's zone. Required; checked on first use of the client, not at boot.
+
+| `quarkus.irods.username`
+| `String`
+| none
+| The client user.
+
+| `quarkus.irods.password`
+| `String`
+| none
+| The user's password. Required for every auth scheme unless an `IrodsAuthenticator` bean or `session-token` is provided. Never logged.
+
+| `quarkus.irods.session-token`
+| `String`
+| none
+| A session token to authenticate with instead of a password. Never logged.
+
+| `quarkus.irods.proxy-username`
+| `String`
+| client user
+| The user that authenticates on the client user's behalf.
+
+| `quarkus.irods.proxy-zone`
+| `String`
+| client zone
+| The proxy user's zone.
+
+| `quarkus.irods.default-resource`
+| `String`
+| server default
+| Resource (`RESC_NAME`) for new data objects.
+
+| `quarkus.irods.app-name`
+| `String`
+| `quarkus-irods`
+| Prefix of the startup option string; the server shows it as the client program.
+|===
+
+== Authentication and TLS
+
+See xref:authentication.adoc[Authentication and TLS] for how these interact.
+
+[cols="3,1,1,3"]
+|===
+| Property | Type | Default | Description
+
+| `quarkus.irods.auth-scheme`
+| `native`, `pam-password`, `irods`
+| `native`
+| How to authenticate.
+
+| `quarkus.irods.auth.ttl`
+| `int`
+| `0`
+| Hours of lifetime requested for a time-limited password. `0` means the server default.
+
+| `quarkus.irods.auth.allow-insecure-pam`
+| `boolean`
+| `false`
+| Allow a PAM password over a connection without TLS.
+
+| `quarkus.irods.auth.allow-insecure-irods-scheme`
+| `boolean`
+| `false`
+| Allow the `irods` scheme's password or session token over a connection without TLS.
+
+| `quarkus.irods.negotiation`
+| `require`, `dont-care`, `refuse`
+| `require`
+| The client's TLS policy for client-server negotiation.
+
+| `quarkus.irods.tls-configuration-name`
+| `String`
+| none
+| Name of a Quarkus TLS registry configuration (trust store, client certificate, hostname verification). Unset: the JVM's default trust store, hostname verification on.
+
+| `quarkus.irods.encryption.algorithm`
+| `String`
+| `AES-256-CBC`
+| Encryption algorithm name sent to the server after the TLS upgrade.
+
+| `quarkus.irods.encryption.key-size`
+| `int`
+| `32`
+| Key size in bytes.
+
+| `quarkus.irods.encryption.salt-size`
+| `int`
+| `8`
+| Salt size in bytes.
+
+| `quarkus.irods.encryption.hash-rounds`
+| `int`
+| `16`
+| Key-derivation hash rounds.
+|===
+
+== Pool
+
+[cols="3,1,1,3"]
+|===
+| Property | Type | Default | Description
+
+| `quarkus.irods.pool.max-size`
+| `int`
+| `8`
+| Maximum number of connections. `writeParallel` may use at most `max-size - 1` streams.
+
+| `quarkus.irods.pool.acquire-timeout`
+| `Duration`
+| `30s`
+| How long a caller waits for a free connection before failing with `IrodsPoolExhaustedException`.
+
+| `quarkus.irods.pool.idle-timeout`
+| `Duration`
+| `5m`
+| Idle connections are closed after this long.
+
+| `quarkus.irods.pool.max-lifetime`
+| `Duration`
+| `30m`
+| Connections are replaced after this age.
+
+| `quarkus.irods.pool.validation-interval`
+| `Duration`
+| `60s`
+| A connection idle longer than this is probed before it is handed out.
+|===
+
+== Transfers
+
+[cols="3,1,1,3"]
+|===
+| Property | Type | Default | Description
+
+| `quarkus.irods.transfer.chunk-size`
+| `MemorySize`
+| `4M`
+| Bytes per read or write request. See xref:transfers.adoc[Transfers] for sizing.
+
+| `quarkus.irods.transfer.parallel-streams`
+| `int`
+| `4`
+| Default stream count of `writeParallel` when the call does not give one. Must be between 1 and `pool.max-size - 1`.
+|===
+
+== Build-time properties
+
+Fixed at application build.
+
+[cols="3,1,1,3"]
+|===
+| Property | Type | Default | Description
+
+| `quarkus.irods.health.enabled`
+| `boolean`
+| `true`
+| Whether the readiness check `irods` is published when SmallRye Health is present.
+
+| `quarkus.irods.devservices.enabled`
+| `boolean`
+| `true`
+| Whether Dev Services starts a server in dev and test mode. Skipped anyway when `quarkus.irods.host` is set or no container runtime is available.
+
+| `quarkus.irods.devservices.image-name`
+| `String`
+| `ghcr.io/sitenetsoft/quarkus-irods-dev:5.1.0`
+| Server image. The default image must exist locally until it is published (see xref:dev-services.adoc[Dev Services]); it is never pulled.
+
+| `quarkus.irods.devservices.port`
+| `int`
+| random free port
+| Fixed host port for the server.
+
+| `quarkus.irods.devservices.zone`
+| `String`
+| `tempZone`
+| Zone of the server and of the injected client.
+
+| `quarkus.irods.devservices.username`
+| `String`
+| `rods`
+| User of the injected client.
+
+| `quarkus.irods.devservices.password`
+| `String`
+| `rods`
+| Password of the injected client. Never logged.
+
+| `quarkus.irods.devservices.shared`
+| `boolean`
+| `true`
+| Whether the container is shared between applications in dev mode, found through the `quarkus-dev-service-irods` label.
+
+| `quarkus.irods.devservices.service-name`
+| `String`
+| `irods`
+| Value of the `quarkus-dev-service-irods` label.
+|===

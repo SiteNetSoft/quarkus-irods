@@ -1,0 +1,54 @@
+name: Dev Service images
+
+# Builds the all-in-one iRODS dev images and pushes them to GitHub Container Registry, where the
+# Dev Service can pull them. Development and tests only: the images have no TLS certificate and
+# well-known credentials.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - devservices-image/**
+      - .github/workflows/devservices-image.yml
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/sitenetsoft/quarkus-irods-dev
+
+jobs:
+  push:
+    name: Push ${{ matrix.irods }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - irods: '5.1.0'
+            context: devservices-image/irods5
+          - irods: '4.3.5'
+            context: devservices-image/irods4
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: ${{ env.IMAGE }}:${{ matrix.irods }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=iRODS ${{ matrix.irods }} dev server for the quarkus-irods Dev Service (development and tests only)

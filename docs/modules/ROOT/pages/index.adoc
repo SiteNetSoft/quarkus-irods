@@ -1,0 +1,115 @@
+= Quarkus iRODS
+:description: A Quarkus extension with a non-blocking iRODS client: Vert.x transport, Mutiny API, a blocking view, Dev Services, health and native image support.
+
+include::./includes/attributes.adoc[]
+
+This extension gives a Quarkus application a client for https://irods.org[iRODS]. The client speaks the iRODS wire protocol over Vert.x sockets, so no call blocks an event-loop thread, and every call returns a Mutiny `Uni` or `Multi`. A blocking view of the same client is provided for code that runs on worker threads.
+
+The packing-instruction classes and the authentication hash logic come from https://github.com/irods/irods4j[irods4j] (BSD-3-Clause); the connection handling, pooling, streaming and everything Quarkus-specific are this project's own. See `NOTICE` in the repository.
+
+== Install
+
+[source,xml,subs="attributes+"]
+----
+<dependency>
+    <groupId>org.sitenetsoft</groupId>
+    <artifactId>quarkus-irods</artifactId>
+    <version>{project-version}</version>
+</dependency>
+----
+
+Gradle:
+
+[source,groovy,subs="attributes+"]
+----
+implementation 'org.sitenetsoft:quarkus-irods:{project-version}'
+----
+
+The deployment module `quarkus-irods-deployment` is resolved by Quarkus itself; never declare it. The extension is built against Quarkus {quarkus-version} and targets Java 21 or later.
+
+== Minimal configuration
+
+[source,properties]
+----
+quarkus.irods.host=irods.example.org
+quarkus.irods.zone=tempZone
+quarkus.irods.username=alice
+quarkus.irods.password=${IRODS_PASSWORD}
+----
+
+`quarkus.irods.zone` is required. It is checked when the client is first used, not at boot, so an application without a zone still starts. The default `quarkus.irods.negotiation=require` demands TLS, which a production server normally offers; see xref:authentication.adoc[Authentication and TLS].
+
+In dev and test mode, leave `quarkus.irods.host` unset and a Dev Service starts a server for you; see xref:dev-services.adoc[Dev Services].
+
+== First read and write, with Mutiny
+
+Inject `IrodsClient`. Every method returns a `Uni` or a `Multi`; nothing is sent until you subscribe.
+
+[source,java]
+----
+import io.smallrye.mutiny.Multi;
+import io.smallrye.mutiny.Uni;
+import io.vertx.core.buffer.Buffer;
+import jakarta.inject.Inject;
+import org.sitenetsoft.quarkus.irods.client.IrodsClient;
+import org.sitenetsoft.quarkus.irods.client.model.ReadOptions;
+import org.sitenetsoft.quarkus.irods.client.model.WriteOptions;
+
+public class Greeter {
+
+    @Inject
+    IrodsClient irods;
+
+    Uni<String> roundTrip() {
+        String path = "/tempZone/home/rods/hello.txt";
+        Multi<Buffer> data = Multi.createFrom().item(Buffer.buffer("hello iRODS"));
+
+        return irods.write(path, data, WriteOptions.defaults())
+                .chain(written -> irods.read(path, ReadOptions.defaults())
+                        .collect().in(Buffer::buffer, Buffer::appendBuffer))
+                .map(Buffer::toString);
+    }
+}
+----
+
+`write` returns a `WriteResult` once the replica is closed. `read` emits chunks of at most `quarkus.irods.transfer.chunk-size` bytes and asks the server for the next chunk only when the subscriber asks for one.
+
+== First read and write, blocking
+
+Inject `BlockingIrodsClient` in code that may block: a plain thread, a `@Blocking` method, a worker, or a virtual-thread verticle.
+
+[source,java]
+----
+import java.io.InputStream;
+import java.io.ByteArrayInputStream;
+import org.sitenetsoft.quarkus.irods.client.BlockingIrodsClient;
+
+@Inject
+BlockingIrodsClient irods;
+
+String roundTrip() throws Exception {
+    String path = "/tempZone/home/rods/hello.txt";
+    irods.write(path, new ByteArrayInputStream("hello iRODS".getBytes()), WriteOptions.defaults());
+    try (InputStream in = irods.read(path, ReadOptions.defaults())) {
+        return new String(in.readAllBytes());
+    }
+}
+----
+
+Rules of the blocking view:
+
+* It must not be called on an event-loop thread. Every method throws `IllegalStateException` before doing any I/O when it is.
+* It does not re-deliver results on the caller's Vert.x context. The caller is blocked waiting, so doing so on a worker or virtual-thread context could deadlock.
+* The `InputStream` from `read`, and the `Stream` from `list`, `queryStream` and `metadata`, hold a pooled connection until they finish. Close them (try-with-resources), also when you stop early.
+
+== Paths
+
+Logical paths are absolute (`/zone/home/user/...`). A null, blank or relative path fails before anything is sent, with `IllegalArgumentException`.
+
+== Where to go next
+
+* xref:configuration.adoc[Configuration Reference]
+* xref:authentication.adoc[Authentication and TLS]: schemes, TLS, the Dev Service downgrade
+* xref:transfers.adoc[Transfers]: streaming, parallel writes, chunk sizing
+* xref:queries-and-rules.adoc[Queries, Metadata and Rules]
+* xref:low-level.adoc[Low-Level Access]: `withConnection` and the frame format
