@@ -1,0 +1,122 @@
+package org.sitenetsoft.quarkus.irods.deployment.devservices;
+
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+
+import org.sitenetsoft.quarkus.irods.client.AuthScheme;
+import org.sitenetsoft.quarkus.irods.client.IrodsClientOptions;
+import org.sitenetsoft.quarkus.irods.client.IrodsCredentials;
+import org.sitenetsoft.quarkus.irods.client.Negotiation;
+import org.sitenetsoft.quarkus.irods.client.auth.AuthFlow;
+import org.sitenetsoft.quarkus.irods.client.codec.PiCodec;
+import org.sitenetsoft.quarkus.irods.client.connection.Handshake;
+import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
+import org.testcontainers.containers.ContainerLaunchException;
+import org.testcontainers.containers.wait.strategy.AbstractWaitStrategy;
+
+import io.vertx.core.Vertx;
+
+/**
+ * Declares the iRODS dev container ready in two steps.
+ * <ol>
+ * <li>The marker file the image writes right before it execs the final server must exist.
+ * The image's first boot starts a temporary server that already accepts logins, so a login alone
+ * is too early. A log line is no safe signal either: a reused or restarted container keeps the
+ * lines of earlier boots. The marker is cleared at every entrypoint start.</li>
+ * <li>A handshake plus a native login must succeed. It is retried every second.</li>
+ * </ol>
+ * Both steps share one startup timeout (180 s by default).
+ */
+final class IrodsReadyWaitStrategy extends AbstractWaitStrategy {
+
+    /** Written by the image's entrypoint.sh right before it execs the final server. */
+    static final String MARKER = "/var/lib/irods/final-server-started";
+
+    private static final Duration RETRY_INTERVAL = Duration.ofSeconds(1);
+    private static final Duration ATTEMPT_TIMEOUT = Duration.ofSeconds(10);
+
+    private final String zone;
+    private final String username;
+    private final String password;
+
+    IrodsReadyWaitStrategy(String zone, String username, String password) {
+        this.zone = zone;
+        this.username = username;
+        this.password = password;
+    }
+
+    @Override
+    protected void waitUntilReady() {
+        long deadline = System.nanoTime() + startupTimeout.toNanos();
+        awaitMarker(deadline);
+        awaitLogin(deadline);
+    }
+
+    /** Step 1: poll for the marker file inside the container. */
+    private void awaitMarker(long deadline) {
+        while (System.nanoTime() < deadline) {
+            try {
+                if (waitStrategyTarget.execInContainer("test", "-f", MARKER).getExitCode() == 0) {
+                    return;
+                }
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                    throw new ContainerLaunchException("Interrupted while waiting for iRODS", e);
+                }
+                // The container may not accept exec yet: try again.
+            }
+            sleep();
+        }
+        throw new ContainerLaunchException("iRODS did not start its final server within " + startupTimeout);
+    }
+
+    /** Step 2: handshake plus native login until one succeeds. */
+    private void awaitLogin(long deadline) {
+        Vertx vertx = Vertx.vertx();
+        try {
+            // The dev image runs with client_server_policy CS_NEG_REFUSE, so plain TCP.
+            IrodsClientOptions o = IrodsClientOptions.builder()
+                    .host(waitStrategyTarget.getHost())
+                    .port(waitStrategyTarget.getMappedPort(IrodsContainer.IRODS_PORT))
+                    .zone(zone)
+                    .username(username)
+                    .negotiation(Negotiation.REFUSE)
+                    .build();
+            Throwable last = null;
+            while (System.nanoTime() < deadline) {
+                try {
+                    login(vertx, o);
+                    return;
+                } catch (RuntimeException e) {
+                    last = e;
+                }
+                sleep();
+            }
+            // The message names the zone and user only, never the password.
+            throw new ContainerLaunchException("iRODS did not accept a native login for " + username + "#" + zone
+                    + " within " + startupTimeout, last);
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().orTimeout(5, TimeUnit.SECONDS).join();
+        }
+    }
+
+    private void login(Vertx vertx, IrodsClientOptions o) {
+        IrodsConnection conn = Handshake.connect(vertx, o, new PiCodec()).await().atMost(ATTEMPT_TIMEOUT);
+        try {
+            AuthFlow.authenticate(conn, AuthScheme.NATIVE, new IrodsCredentials.Password(password), o)
+                    .await().atMost(ATTEMPT_TIMEOUT);
+        } finally {
+            conn.disconnect().await().atMost(ATTEMPT_TIMEOUT);
+        }
+    }
+
+    private static void sleep() {
+        try {
+            Thread.sleep(RETRY_INTERVAL.toMillis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ContainerLaunchException("Interrupted while waiting for iRODS", e);
+        }
+    }
+}

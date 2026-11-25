@@ -8,6 +8,8 @@ dependencies {
     api 'io.quarkus:quarkus-arc'
     api 'io.quarkus:quarkus-vertx'
     api 'io.quarkus:quarkus-tls-registry'
+    // Marks the extension as a Dev Services provider (the Dev Services framework checks for it).
+    implementation 'io.quarkus:quarkus-devservices'
     api 'io.smallrye.reactive:mutiny'
 
     implementation('org.irods:irods4j:0.8.0') {

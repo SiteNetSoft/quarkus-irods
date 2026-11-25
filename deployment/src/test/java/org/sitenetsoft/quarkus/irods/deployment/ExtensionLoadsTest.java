@@ -12,6 +12,7 @@ class ExtensionLoadsTest {
     @RegisterExtension
     static final QuarkusUnitTest app = new QuarkusUnitTest()
             .withEmptyApplication()
+            .overrideConfigKey("quarkus.irods.devservices.enabled", "false")
             .setLogRecordPredicate(record -> record.getMessage() != null
                     && record.getMessage().contains("Installed features"))
             .assertLogRecords(records -> assertThat(records)
