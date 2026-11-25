@@ -1,0 +1,7 @@
+quarkus-irods
+Copyright 2026 SiteNetSoft
+
+This product includes software developed by the iRODS Consortium:
+
+  irods4j (https://github.com/irods/irods4j)
+  Licensed under the BSD 3-Clause License.

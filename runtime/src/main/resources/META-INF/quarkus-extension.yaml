@@ -1,0 +1,13 @@
+name: "iRODS client"
+description: "Non-blocking iRODS client for Quarkus, built on the Vert.x transport with a Mutiny API"
+artifactId: "quarkus-irods"
+metadata:
+  keywords:
+    - "irods"
+    - "storage"
+    - "data-grid"
+    - "reactive"
+  categories:
+    - "data"
+  status: "preview"
+  guide: "https://sitenetsoft.org/quarkus-irods/"

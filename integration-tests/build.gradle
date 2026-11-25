@@ -1,0 +1,14 @@
+plugins {
+    id 'io.quarkus'
+}
+
+dependencies {
+    implementation enforcedPlatform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
+    implementation project(':runtime')
+
+    testImplementation 'io.quarkus:quarkus-junit5'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}

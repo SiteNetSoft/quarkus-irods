@@ -1,0 +1,139 @@
+allprojects {
+    group = 'org.sitenetsoft'
+    version = '0.1.0-SNAPSHOT'
+
+    repositories {
+        mavenCentral()
+        mavenLocal()
+    }
+}
+
+subprojects {
+    apply plugin: 'java'
+    apply plugin: 'jacoco'
+
+    // Build with JDK 25, emit Java 21 bytecode.
+    tasks.withType(JavaCompile).configureEach {
+        options.encoding = 'UTF-8'
+        options.release = 21
+    }
+
+    tasks.named('compileJava') {
+        options.compilerArgs << '-parameters'
+    }
+
+    jacoco {
+        toolVersion = '0.8.15'
+    }
+
+    tasks.named('jacocoTestReport') {
+        reports {
+            xml.required = true
+            html.required = true
+        }
+    }
+
+    // Host has an unstable CPU: single test fork, C1 only.
+    tasks.withType(Test).configureEach {
+        jvmArgs '-XX:TieredStopAtLevel=1'
+        maxParallelForks = 1
+    }
+
+    tasks.named('test') {
+        finalizedBy tasks.named('jacocoTestReport')
+    }
+}
+
+// ---- Publishing (runtime and deployment; integration-tests is not published) ----
+//
+// The Quarkus extension descriptor generated into the runtime jar points at
+// org.sitenetsoft:quarkus-irods-deployment, so the published artifact ids must match exactly
+// or Quarkus cannot resolve the deployment module at augmentation time.
+// Bound to a script-local variable as well: closures below run in the subprojects' scope, and
+// Gradle 10 drops the implicit lookup of a parent project's extra properties.
+def publishedArtifactIds = [runtime: 'quarkus-irods', deployment: 'quarkus-irods-deployment']
+ext.publishedArtifactIds = publishedArtifactIds
+
+configure(subprojects.findAll { publishedArtifactIds.containsKey(it.name) }) { proj ->
+    apply plugin: 'maven-publish'
+    apply plugin: 'signing'
+
+    base {
+        archivesName = publishedArtifactIds[proj.name]
+    }
+
+    java {
+        withSourcesJar()
+        withJavadocJar()
+    }
+
+    // Quarkus extensions depend on the BOM via enforcedPlatform, which Gradle Module Metadata
+    // cannot express. These are consumed as Maven artifacts, so publish the POM only.
+    tasks.withType(GenerateModuleMetadata).configureEach {
+        enabled = false
+    }
+
+    // Central requires a javadoc jar; doclint would fail the build on inherited Quarkus javadoc.
+    tasks.named('javadoc') {
+        options.addStringOption('Xdoclint:none', '-quiet')
+        // The deployment module exposes only package-private build steps, so javadoc finds
+        // nothing to document and errors. Central still wants the jar, empty is fine.
+        if (proj.name == 'deployment') {
+            failOnError = false
+        }
+    }
+
+    publishing {
+        publications {
+            maven(MavenPublication) {
+                from components.java
+                artifactId = publishedArtifactIds[proj.name]
+                pom {
+                    name = artifactId
+                    description = switch (proj.name) {
+                        case 'runtime' -> 'Quarkus extension providing a non-blocking iRODS client'
+                        default -> 'Deployment module for the Quarkus iRODS extension'
+                    }
+                    url = 'https://github.com/SiteNetSoft/quarkus-irods'
+                    licenses {
+                        license {
+                            name = 'The Apache License, Version 2.0'
+                            url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
+                        }
+                    }
+                    developers {
+                        developer {
+                            id = 'jnbdz'
+                            name = 'Jean-Nicolas Boulay Desjardins'
+                            organization = 'SiteNetSoft'
+                            organizationUrl = 'https://github.com/SiteNetSoft'
+                        }
+                    }
+                    scm {
+                        connection = 'scm:git:https://github.com/SiteNetSoft/quarkus-irods.git'
+                        developerConnection = 'scm:git:ssh://git@github.com/SiteNetSoft/quarkus-irods.git'
+                        url = 'https://github.com/SiteNetSoft/quarkus-irods'
+                    }
+                }
+            }
+        }
+        repositories {
+            // A local staging layout: upload this directory as a bundle to the Central Portal.
+            maven {
+                name = 'staging'
+                url = rootProject.layout.buildDirectory.dir('staging-deploy')
+            }
+        }
+    }
+
+    signing {
+        def signingKey = findProperty('signingKey') ?: System.getenv('SIGNING_KEY')
+        def signingPassword = findProperty('signingPassword') ?: System.getenv('SIGNING_PASSWORD')
+        // Unsigned local builds stay possible; releases must be signed.
+        required = { signingKey != null && !version.toString().endsWith('SNAPSHOT') }
+        if (signingKey != null) {
+            useInMemoryPgpKeys(signingKey.toString(), signingPassword?.toString())
+        }
+        sign publishing.publications.maven
+    }
+}
