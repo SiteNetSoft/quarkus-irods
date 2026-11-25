@@ -21,6 +21,8 @@ dependencies {
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
     testImplementation 'org.assertj:assertj-core:3.27.7'
     testImplementation 'org.testcontainers:testcontainers'
+    // Lets Vert.x SelfSignedCertificate generate test certificates (TLS tests).
+    testImplementation 'org.bouncycastle:bcpkix-jdk18on'
 }
 
 tasks.named('test') {

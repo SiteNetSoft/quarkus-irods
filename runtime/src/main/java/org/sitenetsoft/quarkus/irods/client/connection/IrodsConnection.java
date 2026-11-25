@@ -76,6 +76,10 @@ public final class IrodsConnection {
     /** Readable from any thread; true as soon as anyone knows the connection must not be used. */
     private volatile boolean broken;
 
+    /** Run once when the socket has closed, for whatever reason (see {@link #whenSocketClosed}). */
+    private volatile Runnable onSocketClosed = () -> {
+    };
+
     /**
      * Wraps an already connected socket. Must be called on {@code context}, the context the
      * socket was connected from, so its handlers run there.
@@ -90,8 +94,19 @@ public final class IrodsConnection {
         // bytes, so nothing here needs to change for TLS.
         socket.handler(new FrameDecoder(codec, this::onFrame, t -> fail(asConnectionError(t))));
         socket.exceptionHandler(t -> fail(asConnectionError(t)));
-        socket.closeHandler(v -> fail(connectionError(IRODSErrorCodes.SYS_SOCK_READ_ERR,
-                "Connection closed by peer", null)));
+        socket.closeHandler(v -> {
+            fail(connectionError(IRODSErrorCodes.SYS_SOCK_READ_ERR, "Connection closed by peer", null));
+            onSocketClosed.run();
+        });
+    }
+
+    /**
+     * Registers an action to run when the socket closes (peer close, failure or disconnect).
+     * Used by the handshake to close a NetClient that was created for this one connection.
+     * Must be called on {@code context} right after construction, before the socket can close.
+     */
+    void whenSocketClosed(Runnable action) {
+        this.onSocketClosed = action;
     }
 
     /**
