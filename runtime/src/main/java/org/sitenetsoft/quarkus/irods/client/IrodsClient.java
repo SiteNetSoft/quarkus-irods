@@ -241,9 +241,15 @@ public final class IrodsClient implements AutoCloseable {
      * connection until {@link IrodsDataObjectStream#close} has completed; always close it.
      * {@code opts.resource} and {@code opts.replicaNumber} pick the replica, {@code
      * opts.replicaToken} joins a replica another stream holds open for writing.
+     * <p>
+     * Not through {@link #call}: its {@code emitOn} hop could drop the stream if the subscriber
+     * cancels while the hop waits on the caller's context, and the stream would never be closed.
+     * The stream open does the hop itself, inside its guarded hand-off.
      */
     public Uni<IrodsDataObjectStream> open(String logicalPath, OpenMode mode, OpenOptions opts) {
-        return call(() -> {
+        return Uni.createFrom().deferred(() -> {
+            Context caller = Vertx.currentContext();
+            Executor deliverOn = caller == null ? null : task -> caller.runOnContext(v -> task.run());
             requirePath(logicalPath);
             Kvp keywords = new Kvp();
             if (opts.resource() != null) {
@@ -255,7 +261,8 @@ public final class IrodsClient implements AutoCloseable {
             if (opts.replicaToken() != null) {
                 keywords.put(Keywords.REPLICA_TOKEN, opts.replicaToken());
             }
-            return IrodsDataObjectStream.open(pool.acquire(), codec.json(), logicalPath, mode, keywords.build());
+            return IrodsDataObjectStream.open(pool.acquire(), codec.json(), logicalPath, mode, keywords.build(),
+                    deliverOn);
         });
     }
 
@@ -282,7 +289,7 @@ public final class IrodsClient implements AutoCloseable {
                 keywords.put(Keywords.REPL_NUM, String.valueOf(opts.replicaNumber()));
             }
             Uni<IrodsDataObjectStream> opening = IrodsDataObjectStream.open(pool.acquire(), codec.json(),
-                    logicalPath, OpenMode.READ, keywords.build());
+                    logicalPath, OpenMode.READ, keywords.build(), null);
             return DataObjectReader.read(opening, opts.offset(), opts.length(), options.chunkSize());
         });
     }
@@ -304,7 +311,7 @@ public final class IrodsClient implements AutoCloseable {
             }
             OpenMode mode = opts.append() ? OpenMode.WRITE_APPEND : OpenMode.WRITE_TRUNCATE;
             Uni<IrodsDataObjectStream> opening = IrodsDataObjectStream.open(pool.acquire(), codec.json(),
-                    logicalPath, mode, keywords.build());
+                    logicalPath, mode, keywords.build(), null);
             return DataObjectWriter.write(opening, logicalPath, data, options.chunkSize(), opts.computeChecksum());
         });
     }

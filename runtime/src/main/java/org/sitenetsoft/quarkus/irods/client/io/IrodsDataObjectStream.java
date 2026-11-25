@@ -5,17 +5,23 @@ package org.sitenetsoft.quarkus.irods.client.io;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
+import org.irods.irods4j.low_level.api.IRODSErrorCodes;
 import org.irods.irods4j.low_level.protocol.packing_instructions.BinBytesBuf_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.DataObjInp_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.FileLseekOut_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.KeyValPair_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.OpenedDataObjInp_PI;
+import org.sitenetsoft.quarkus.irods.client.IrodsException;
 import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
 import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
+import org.sitenetsoft.quarkus.irods.client.internal.ErrorMapping;
+import org.sitenetsoft.quarkus.irods.client.internal.HandOff;
 import org.sitenetsoft.quarkus.irods.client.internal.Kvp;
 import org.sitenetsoft.quarkus.irods.client.model.OpenMode;
 import org.sitenetsoft.quarkus.irods.client.pool.PooledConnection;
@@ -68,28 +74,21 @@ public final class IrodsDataObjectStream {
      * Takes a connection from {@code acquire} and opens the replica on it (rcReplicaOpen). If the
      * open fails the connection is released and the Uni fails.
      * <p>
-     * The open is never abandoned half-way: if the subscriber cancels, the acquire and open still
-     * run to their end, and a replica that did get opened is closed (without updating anything)
-     * and its connection released. Otherwise a cancelled open would leave a descriptor open on a
-     * connection nobody gives back.
+     * The open is never abandoned half-way, and the opened stream is never lost: if the
+     * subscriber cancels, the acquire and open still run to their end, and a replica that did get
+     * opened but did not reach the subscriber is closed (without updating anything) and its
+     * connection released. See {@link HandOff}.
+     *
+     * @param deliverOn where to deliver the stream or the failure (the caller's context), or null
+     *            for the connection's event loop
      */
     public static Uni<IrodsDataObjectStream> open(Uni<PooledConnection> acquire, ObjectMapper json, String logicalPath,
-            OpenMode mode, KeyValPair_PI keywords) {
+            OpenMode mode, KeyValPair_PI keywords, Executor deliverOn) {
         Uni<IrodsDataObjectStream> work = acquire.flatMap(pooled -> openOn(pooled, json, logicalPath, mode, keywords));
-        return Uni.createFrom().emitter(emitter -> {
-            AtomicBoolean subscriberGone = new AtomicBoolean();
-            // Runs on cancellation, and also after our own complete/fail, when it no longer matters.
-            emitter.onTermination(() -> subscriberGone.set(true));
-            work.subscribe().with(stream -> {
-                if (subscriberGone.get()) {
-                    stream.close(false, false, false).subscribe().with(ignored -> {
-                    }, ignored -> {
-                    });
-                } else {
-                    emitter.complete(stream);
-                }
-            }, emitter::fail);
-        });
+        return HandOff.handOff(work, deliverOn, stream -> stream.close(false, false, false).subscribe().with(
+                ignored -> {
+                }, ignored -> {
+                }));
     }
 
     private static Uni<IrodsDataObjectStream> openOn(PooledConnection pooled, ObjectMapper json, String logicalPath,
@@ -112,8 +111,13 @@ public final class IrodsDataObjectStream {
                     // {"replica_number": n, ...}, ...}.
                     try {
                         JsonNode info = readJson(json, reply.body(BinBytesBuf_PI.class).buf);
-                        return new IrodsDataObjectStream(pooled, json, reply.intInfo(),
-                                info.path("data_object_info").path("replica_number").asInt(),
+                        JsonNode replicaNumber = info.path("data_object_info").path("replica_number");
+                        if (!replicaNumber.isIntegralNumber() || !replicaNumber.canConvertToInt()) {
+                            // Fail closed: a missing number must not silently become replica 0.
+                            throw protocolError("The replica open reply has no data_object_info.replica_number: "
+                                    + reply.body(BinBytesBuf_PI.class).buf);
+                        }
+                        return new IrodsDataObjectStream(pooled, json, reply.intInfo(), replicaNumber.asInt(),
                                 info.path("replica_token").asText(null));
                     } catch (RuntimeException e) {
                         // The replica is open but we cannot describe it. Fail closed: drop the
@@ -137,11 +141,17 @@ public final class IrodsDataObjectStream {
             }
             OpenedDataObjInp_PI input = opened();
             input.len = len;
-            // The reply's intInfo is the number of bytes read; the bytes are its binary section.
-            return conn.request(ApiNumbers.DATA_OBJ_READ, input, Buffer.buffer())
-                    .map(reply -> reply.intInfo() < reply.bytes().length()
-                            ? reply.bytes().getBuffer(0, reply.intInfo())
-                            : reply.bytes());
+            // The reply's intInfo is the number of bytes read (a negative one already failed as an
+            // iRODS error); the bytes are its binary section. Fail closed if the server claims
+            // more bytes than it sent, or more than we asked for.
+            return conn.request(ApiNumbers.DATA_OBJ_READ, input, Buffer.buffer()).map(reply -> {
+                int count = reply.intInfo();
+                if (count > reply.bytes().length() || count > len) {
+                    throw lengthError("Read reply claims " + count + " bytes but carries " + reply.bytes().length()
+                            + " (asked for " + len + ")");
+                }
+                return count < reply.bytes().length() ? reply.bytes().getBuffer(0, count) : reply.bytes();
+            });
         });
     }
 
@@ -152,7 +162,13 @@ public final class IrodsDataObjectStream {
             OpenedDataObjInp_PI input = opened();
             input.len = b.length();
             // The data travels as the request's binary section; intInfo of the reply is the count.
-            return conn.request(ApiNumbers.DATA_OBJ_WRITE, input, b).map(reply -> reply.intInfo());
+            // Anything but the full length is a failure: the caller's bytes would be lost unseen.
+            return conn.request(ApiNumbers.DATA_OBJ_WRITE, input, b).map(reply -> {
+                if (reply.intInfo() != b.length()) {
+                    throw lengthError("Short write: the server took " + reply.intInfo() + " of " + b.length() + " bytes");
+                }
+                return reply.intInfo();
+            });
         });
     }
 
@@ -249,6 +265,16 @@ public final class IrodsDataObjectStream {
         input.l1descInx = fd;
         input.KeyValPair_PI = new Kvp().build();
         return input;
+    }
+
+    private static IrodsException lengthError(String message) {
+        int code = IRODSErrorCodes.SYS_COPY_LEN_ERR;
+        return new IrodsException(code, ErrorMapping.codeName(code), message, List.of());
+    }
+
+    private static IrodsException protocolError(String message) {
+        int code = IRODSErrorCodes.SYS_INTERNAL_ERR;
+        return new IrodsException(code, ErrorMapping.codeName(code), message, List.of());
     }
 
     private static JsonNode readJson(ObjectMapper json, String text) {

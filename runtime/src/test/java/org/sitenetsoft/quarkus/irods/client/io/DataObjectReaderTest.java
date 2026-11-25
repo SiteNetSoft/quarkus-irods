@@ -7,6 +7,9 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import org.irods.irods4j.low_level.protocol.packing_instructions.BinBytesBuf_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.OpenedDataObjInp_PI;
@@ -48,6 +51,13 @@ class DataObjectReaderTest {
     private IrodsPool pool;
     /** The fake's read position; touched only by the fake server's event loop. */
     private long position;
+    private final AtomicInteger connects = new AtomicInteger();
+
+    /** When set, the fake keeps the read reply in heldReply instead of sending it. */
+    private volatile boolean holdReadReply;
+    private final AtomicReference<Buffer> heldReply = new AtomicReference<>();
+    private volatile boolean heldReplySent;
+    private volatile boolean closeCameAfterHeldReply;
 
     @BeforeAll
     static void startVertx() {
@@ -63,7 +73,10 @@ class DataObjectReaderTest {
     void start() {
         server = FakeIrodsServer.start(vertx).onFrame(this::answer);
         pool = new IrodsPool(vertx, PoolOptions.defaults(),
-                () -> Uni.createFrom().item(server::connectRaw).runSubscriptionOn(connectThread),
+                () -> Uni.createFrom().item(() -> {
+                    connects.incrementAndGet();
+                    return server.connectRaw();
+                }).runSubscriptionOn(connectThread),
                 conn -> Uni.createFrom().voidItem());
     }
 
@@ -89,8 +102,18 @@ class DataObjectReaderTest {
                 OpenedDataObjInp_PI in = codec.fromXml(frame.body(), OpenedDataObjInp_PI.class);
                 int n = (int) Math.min(in.len, SIZE - position);
                 position += n;
-                yield List.of(server.replyWithBytes(n, Buffer.buffer(new byte[n])));
+                Buffer reply = server.replyWithBytes(n, Buffer.buffer(new byte[n]));
+                if (holdReadReply) {
+                    heldReply.set(reply); // the test sends it later
+                    yield List.of();
+                }
+                yield List.of(reply);
             }
+            case ApiNumbers.REPLICA_CLOSE -> {
+                closeCameAfterHeldReply = heldReplySent;
+                yield List.of(server.reply(0, null));
+            }
+            case ApiNumbers.OBJ_STAT -> List.of(server.reply(77, null)); // a reply recognisable as its own
             default -> List.of(server.reply(0, null));
         };
     }
@@ -103,7 +126,7 @@ class DataObjectReaderTest {
 
     private AssertSubscriber<Buffer> subscribe() {
         Uni<IrodsDataObjectStream> opening = IrodsDataObjectStream.open(pool.acquire(), codec.json(), PATH,
-                OpenMode.READ, new Kvp().build());
+                OpenMode.READ, new Kvp().build(), null);
         return DataObjectReader.read(opening, 0, -1, 64 * KIB).subscribe().withSubscriber(AssertSubscriber.create(0));
     }
 
@@ -141,6 +164,50 @@ class DataObjectReaderTest {
         assertThat(json.get("update_status").asBoolean()).isFalse();
         assertThat(json.get("compute_checksum").asBoolean()).isFalse();
         assertThat(pool.stats().active()).isZero();
+    }
+
+    private static void awaitTrue(BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("timed out waiting for " + what);
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    @Test
+    void cancelDuringAnInFlightReadClosesAfterItsReply() throws Exception {
+        holdReadReply = true;
+        AssertSubscriber<Buffer> sub = subscribe();
+        sub.request(1);
+        awaitTrue(() -> heldReply.get() != null, "the read to be held");
+
+        sub.cancel();
+        Thread.sleep(300);
+        // The close must not overtake the reply the server still owes.
+        assertThat(count(ApiNumbers.REPLICA_CLOSE)).isZero();
+
+        heldReplySent = true;
+        server.push(heldReply.get());
+        awaitTrue(() -> count(ApiNumbers.REPLICA_CLOSE) == 1, "the close");
+
+        assertThat(closeCameAfterHeldReply).isTrue();
+        IrodsFrame close = server.received().stream().filter(f -> f.header().intInfo == ApiNumbers.REPLICA_CLOSE)
+                .findFirst().orElseThrow();
+        JsonNode json = codec.json().readTree(codec.fromXml(close.body(), BinBytesBuf_PI.class).buf);
+        assertThat(json.get("update_size").asBoolean()).isFalse();
+        assertThat(json.get("update_status").asBoolean()).isFalse();
+        assertThat(json.get("compute_checksum").asBoolean()).isFalse();
+        awaitTrue(() -> pool.stats().active() == 0, "the release");
+        assertThat(sub.getItems()).isEmpty(); // the late chunk was discarded
+
+        // The connection goes back to the pool and the next request gets its own reply (77).
+        assertThat(pool.stats().idle()).isEqualTo(1);
+        int status = pool.withConnection(conn -> conn.request(ApiNumbers.OBJ_STAT, null, Buffer.buffer()))
+                .await().atMost(Duration.ofSeconds(5)).intInfo();
+        assertThat(status).isEqualTo(77);
+        assertThat(connects).hasValue(1);
     }
 
     @Test

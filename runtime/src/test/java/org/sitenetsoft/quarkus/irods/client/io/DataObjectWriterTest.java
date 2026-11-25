@@ -11,6 +11,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.irods.irods4j.low_level.protocol.packing_instructions.BinBytesBuf_PI;
 import org.junit.jupiter.api.AfterAll;
@@ -18,6 +20,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.sitenetsoft.quarkus.irods.client.IrodsException;
 import org.sitenetsoft.quarkus.irods.client.codec.IrodsFrame;
 import org.sitenetsoft.quarkus.irods.client.codec.PiCodec;
 import org.sitenetsoft.quarkus.irods.client.connection.ApiNumbers;
@@ -50,6 +53,15 @@ class DataObjectWriterTest {
     private final ExecutorService connectThread = Executors.newSingleThreadExecutor();
     private FakeIrodsServer server;
     private IrodsPool pool;
+    private final AtomicInteger connects = new AtomicInteger();
+
+    /** When set, the fake keeps the write reply in heldReply instead of sending it. */
+    private volatile boolean holdWriteReply;
+    private final AtomicReference<Buffer> heldReply = new AtomicReference<>();
+    private volatile boolean heldReplySent;
+    private volatile boolean closeCameAfterHeldReply;
+    /** The fake reports this many bytes fewer than each write carried. */
+    private volatile int shortBy;
 
     @BeforeAll
     static void startVertx() {
@@ -66,7 +78,10 @@ class DataObjectWriterTest {
         server = FakeIrodsServer.start(vertx).onFrame(this::answer);
         // connectRaw blocks, so it runs on its own thread, not on an event loop.
         pool = new IrodsPool(vertx, PoolOptions.defaults(),
-                () -> Uni.createFrom().item(server::connectRaw).runSubscriptionOn(connectThread),
+                () -> Uni.createFrom().item(() -> {
+                    connects.incrementAndGet();
+                    return server.connectRaw();
+                }).runSubscriptionOn(connectThread),
                 conn -> Uni.createFrom().voidItem());
     }
 
@@ -88,14 +103,26 @@ class DataObjectWriterTest {
                 info.buflen = info.buf.length();
                 yield List.of(server.reply(3, info));
             }
-            case ApiNumbers.DATA_OBJ_WRITE -> List.of(server.reply(frame.bytes().length(), null));
+            case ApiNumbers.DATA_OBJ_WRITE -> {
+                Buffer reply = server.reply(frame.bytes().length() - shortBy, null);
+                if (holdWriteReply) {
+                    heldReply.set(reply); // the test sends it later with sendHeldReply()
+                    yield List.of();
+                }
+                yield List.of(reply);
+            }
+            case ApiNumbers.REPLICA_CLOSE -> {
+                closeCameAfterHeldReply = heldReplySent;
+                yield List.of(server.reply(0, null));
+            }
+            case ApiNumbers.OBJ_STAT -> List.of(server.reply(77, null)); // a reply recognisable as its own
             default -> List.of(server.reply(0, null));
         };
     }
 
     private Uni<WriteResult> write(Multi<Buffer> data, int chunkSize) {
         Uni<IrodsDataObjectStream> opening = IrodsDataObjectStream.open(pool.acquire(), codec.json(), PATH,
-                OpenMode.WRITE_TRUNCATE, new Kvp().build());
+                OpenMode.WRITE_TRUNCATE, new Kvp().build(), null);
         return DataObjectWriter.write(opening, PATH, data, chunkSize, false);
     }
 
@@ -221,6 +248,68 @@ class DataObjectWriterTest {
         JsonNode close = closeJson();
         assertThat(close.get("update_size").asBoolean()).isFalse();
         assertThat(close.get("update_status").asBoolean()).isFalse();
+        awaitNoActiveConnection();
+    }
+
+    private void awaitTrue(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("timed out waiting for " + what);
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    @Test
+    void cancelDuringAnInFlightWriteClosesAfterItsReply() throws Exception {
+        holdWriteReply = true;
+        Multi<Buffer> data = Multi.createBy().concatenating().streams(
+                Multi.createFrom().item(Buffer.buffer(new byte[64 * KIB])),
+                Multi.createFrom().nothing());
+        var subscription = write(data, 64 * KIB).subscribe().with(r -> {
+        }, t -> {
+        });
+        awaitTrue(() -> heldReply.get() != null, "the write to be held");
+
+        subscription.cancel();
+        Thread.sleep(300);
+        // The close must not overtake the reply the server still owes.
+        assertThat(requests(ApiNumbers.REPLICA_CLOSE)).isEmpty();
+
+        heldReplySent = true;
+        server.push(heldReply.get());
+        awaitTrue(() -> !requests(ApiNumbers.REPLICA_CLOSE).isEmpty(), "the close");
+
+        assertThat(closeCameAfterHeldReply).isTrue();
+        JsonNode close = closeJson();
+        assertThat(close.get("update_size").asBoolean()).isFalse();
+        assertThat(close.get("update_status").asBoolean()).isFalse();
+        assertThat(close.get("compute_checksum").asBoolean()).isFalse();
+        awaitNoActiveConnection();
+
+        // The connection goes back to the pool and the next request gets its own reply (77).
+        assertThat(pool.stats().idle()).isEqualTo(1);
+        int status = pool.withConnection(conn -> conn.request(ApiNumbers.OBJ_STAT, null, Buffer.buffer()))
+                .await().atMost(Duration.ofSeconds(5)).intInfo();
+        assertThat(status).isEqualTo(77);
+        assertThat(connects).hasValue(1);
+    }
+
+    @Test
+    void shortWriteFailsAndClosesWithoutUpdates() throws Exception {
+        shortBy = 1;
+        Multi<Buffer> data = Multi.createFrom().item(Buffer.buffer(new byte[1000]));
+
+        assertThatThrownBy(() -> write(data, 64 * KIB).await().atMost(Duration.ofSeconds(10)))
+                .isInstanceOf(IrodsException.class)
+                .hasMessageContaining("999 of 1000")
+                .satisfies(e -> assertThat(((IrodsException) e).codeName()).isEqualTo("SYS_COPY_LEN_ERR"));
+
+        JsonNode close = closeJson();
+        assertThat(close.get("update_size").asBoolean()).isFalse();
+        assertThat(close.get("update_status").asBoolean()).isFalse();
+        assertThat(close.get("compute_checksum").asBoolean()).isFalse();
         awaitNoActiveConnection();
     }
 

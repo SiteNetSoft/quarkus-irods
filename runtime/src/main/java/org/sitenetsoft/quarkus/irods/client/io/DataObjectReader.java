@@ -13,10 +13,14 @@ import io.vertx.core.buffer.Buffer;
  * subscribes to the next read only once the previous one has produced its item and the
  * downstream still has unmet demand.
  * <p>
- * <b>Lifetime.</b> {@code Multi.createFrom().resourceFromUni} opens the stream on subscription and
- * runs the finalizer, a close without updating anything, exactly once: on completion, on failure
- * (the read's error is reported first; a failing close is added to it) and on cancellation. The
- * stream releases the connection once the close is answered.
+ * <b>Lifetime.</b> The resource of {@code Multi.createFrom().resource} is a {@link ReplicaSlot},
+ * made without I/O at subscription, so the finalizer (a close without updating anything) is
+ * guaranteed to run exactly once: on completion, on failure (the read's error is reported first;
+ * a failing close is added to it) and on cancellation. The replica is opened inside the stream,
+ * when the first chunk is asked for, and lands in the slot the moment it is open; so a
+ * cancellation at any point, even while the open is running, finds it there and closes it. The
+ * stream releases the connection once the close is answered. (With {@code resourceFromUni} the
+ * opened stream would pass through an operator that drops it if cancelled at that moment.)
  * <p>
  * <b>Cancellation during a read.</b> The close goes to the same connection, which sends requests
  * strictly in order and only after the previous reply arrived. So the close waits for the
@@ -34,17 +38,14 @@ public final class DataObjectReader {
      * @param chunkSize bytes asked for per read request
      */
     public static Multi<Buffer> read(Uni<IrodsDataObjectStream> opening, long offset, long length, int chunkSize) {
+        // A read changes nothing, so every outcome closes without updating anything (abort).
         return Multi.createFrom()
-                .resourceFromUni(() -> opening, stream -> chunks(stream, offset, length, chunkSize))
+                .resource(() -> new ReplicaSlot(opening), slot -> slot.stream().toMulti()
+                        .onItem().transformToMultiAndConcatenate(stream -> chunks(stream, offset, length, chunkSize)))
                 .withFinalizer(
-                        DataObjectReader::closeQuietly, // completed
-                        (stream, failure) -> closeQuietly(stream), // failed
-                        DataObjectReader::closeQuietly); // cancelled
-    }
-
-    /** A read changes nothing, so the close updates nothing. */
-    private static Uni<Void> closeQuietly(IrodsDataObjectStream stream) {
-        return stream.close(false, false, false);
+                        ReplicaSlot::abort, // completed
+                        (slot, failure) -> slot.abort(), // failed
+                        ReplicaSlot::abort); // cancelled
     }
 
     private static Multi<Buffer> chunks(IrodsDataObjectStream stream, long offset, long length, int chunkSize) {
