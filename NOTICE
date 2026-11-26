@@ -1,7 +1,18 @@
 quarkus-irods
 Copyright 2026 SiteNetSoft
 
-This product includes software developed by the iRODS Consortium:
+Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-  irods4j (https://github.com/irods/irods4j)
+This product includes source code adapted from irods4j
+(https://github.com/irods/irods4j), developed by the iRODS Consortium:
+
+  Copyright (c) 2025, The University of North Carolina at Chapel Hill
   Licensed under the BSD 3-Clause License.
+
+Source files that contain adapted code say so in a header comment
+("Adapted from irods4j <file> (BSD-3-Clause)"). The full irods4j licence
+text, with its copyright notice, conditions and disclaimer, is in
+licenses/irods4j-LICENSE.txt (inside the jars: META-INF/licenses/irods4j-LICENSE.txt).
+
+The runtime also depends on the irods4j library itself
+(org.irods:irods4j), which is distributed under the same licence.

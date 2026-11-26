@@ -67,6 +67,19 @@ configure(subprojects.findAll { publishedArtifactIds.containsKey(it.name) }) { p
         withJavadocJar()
     }
 
+    // Every published jar (classes, sources, javadoc) carries the licence files: BSD-3-Clause
+    // requires the irods4j copyright notice, conditions and disclaimer to travel with code
+    // adapted from it, in source and in binary form.
+    tasks.withType(Jar).configureEach {
+        into('META-INF') {
+            from(rootProject.file('LICENSE'))
+            from(rootProject.file('NOTICE'))
+        }
+        into('META-INF/licenses') {
+            from(rootProject.file('licenses'))
+        }
+    }
+
     // Quarkus extensions depend on the BOM via enforcedPlatform, which Gradle Module Metadata
     // cannot express. These are consumed as Maven artifacts, so publish the POM only.
     tasks.withType(GenerateModuleMetadata).configureEach {
