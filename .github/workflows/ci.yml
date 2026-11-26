@@ -44,6 +44,13 @@ jobs:
         env:
           MATRIX_IRODS: ${{ matrix.irods }}
 
+      # The deployment module's Dev Service tests (DevServicesTest, DevServicesTlsTest) start the
+      # Dev Service's default image, 5.1.0, on every leg. Build it here too, so the 4.3.5 leg never
+      # pulls it from GHCR (where it exists only after a push to main).
+      - name: Build the default (5.1.0) dev image for the Dev Service tests
+        if: matrix.irods != '5.1.0'
+        run: docker build -t ghcr.io/sitenetsoft/quarkus-irods-dev:5.1.0 devservices-image/irods5
+
       # The integration-tests module starts the Dev Service with its default image (5.1.0),
       # so it runs on the 5.1.0 job only; the real-server tests run on both versions.
       - name: Build and real-server tests (5.1.0, with integration tests)
