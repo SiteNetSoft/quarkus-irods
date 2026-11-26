@@ -222,6 +222,8 @@ public final class IrodsClient implements AutoCloseable {
             Kvp destination = new Kvp().flagIf(opts.overwrite(), Keywords.FORCE_FLAG);
             if (opts.destResource() != null) {
                 destination.put(Keywords.DEST_RESC_NAME, opts.destResource());
+            } else {
+                putDefaultResource(destination);
             }
             DataObjCopyInp_PI input = twoPaths(from, new Kvp(), to, destination);
             return pool.withConnection(conn -> conn.request(ApiNumbers.DATA_OBJ_COPY, input, Buffer.buffer()))
@@ -342,8 +344,17 @@ public final class IrodsClient implements AutoCloseable {
             if (opts.replicaToken() != null) {
                 keywords.put(Keywords.REPLICA_TOKEN, opts.replicaToken());
             }
+            // Only the modes that may create the object use the default resource. With no
+            // resource named they are a whole-object put (PUT_OPR): an existing object is written
+            // in its existing replica, never given a second one on the default resource.
+            boolean creates = mode == OpenMode.WRITE_TRUNCATE || mode == OpenMode.WRITE_APPEND;
+            int oprType = IrodsDataObjectStream.NO_OPR_TYPE;
+            if (creates && opts.resource() == null) {
+                putDefaultResource(keywords);
+                oprType = IrodsDataObjectStream.PUT_OPR;
+            }
             return IrodsDataObjectStream.open(pool.acquire(), codec.json(), logicalPath, mode, keywords.build(),
-                    deliverOn);
+                    oprType, deliverOn);
         });
     }
 
@@ -392,10 +403,15 @@ public final class IrodsClient implements AutoCloseable {
             Kvp keywords = new Kvp();
             if (opts.resource() != null) {
                 keywords.put(Keywords.DEST_RESC_NAME, opts.resource());
+            } else {
+                putDefaultResource(keywords);
             }
             OpenMode mode = opts.append() ? OpenMode.WRITE_APPEND : OpenMode.WRITE_TRUNCATE;
+            // No resource named: a whole-object put, so an existing object is written in its
+            // existing replica, never given a second one on the default resource (PUT_OPR).
+            int oprType = opts.resource() == null ? IrodsDataObjectStream.PUT_OPR : IrodsDataObjectStream.NO_OPR_TYPE;
             Uni<IrodsDataObjectStream> opening = IrodsDataObjectStream.open(pool.acquire(), codec.json(),
-                    logicalPath, mode, keywords.build(), null);
+                    logicalPath, mode, keywords.build(), oprType, null);
             return DataObjectWriter.write(opening, logicalPath, data, options.chunkSize(), opts.computeChecksum());
         });
     }
@@ -448,8 +464,18 @@ public final class IrodsClient implements AutoCloseable {
                 throw new IllegalArgumentException("append is not supported by writeParallel");
             }
             return ParallelWriter.write(pool, codec.json(), logicalPath, size, source, streams, options.chunkSize(),
-                    opts.resource(), opts.computeChecksum());
+                    opts.resource(), options.defaultResource(), opts.computeChecksum());
         });
+    }
+
+    /**
+     * Adds the configured default resource ({@link IrodsClientOptions#defaultResource()}), if any,
+     * as the defRescName keyword. Only for calls that name no resource themselves.
+     */
+    private void putDefaultResource(Kvp keywords) {
+        if (options.defaultResource() != null) {
+            keywords.put(Keywords.DEF_RESC_NAME, options.defaultResource());
+        }
     }
 
     // ---- Collections --------------------------------------------------------------------------
@@ -466,7 +492,13 @@ public final class IrodsClient implements AutoCloseable {
         });
     }
 
-    /** Removes a collection (rcRmColl). Without {@code recursive} the collection must be empty. */
+    /**
+     * Removes a collection (rcRmColl). Without {@code recursive} the collection must be empty.
+     * A forced recursive remove makes the server send a progress report after every 10 data
+     * objects it deletes and wait for an acknowledgement; the connection answers those (see
+     * {@link IrodsConnection#requestWithCollectionProgress}), and the Uni completes only when the
+     * whole collection is gone.
+     */
     public Uni<Void> removeCollection(String path, RemoveOptions opts) {
         return call(() -> {
             requirePath(path);
@@ -476,7 +508,8 @@ public final class IrodsClient implements AutoCloseable {
                     .flagIf(opts.force(), Keywords.FORCE_FLAG)
                     .flagIf(opts.recursive(), Keywords.RECURSIVE_OPR)
                     .build();
-            return pool.withConnection(conn -> conn.request(ApiNumbers.RM_COLL, input, Buffer.buffer()))
+            return pool.withConnection(
+                    conn -> conn.requestWithCollectionProgress(ApiNumbers.RM_COLL, input, Buffer.buffer()))
                     .replaceWithVoid();
         });
     }
@@ -867,6 +900,10 @@ public final class IrodsClient implements AutoCloseable {
      * (no partial result); only string (STR_PI) outputs are supported; an output returned but not requested is ignored. A failing rule
      * (for example {@code fail(-1000)}) fails with an {@link IrodsException} carrying the
      * server's negative code.
+     * <p>
+     * Client-side microservices are not supported: a rule that calls {@code msiDataObjPut} or
+     * {@code msiDataObjGet} makes the server ask the client to transfer a local file. That call
+     * fails with {@link IrodsConnectionException} and its connection is dropped (never reused).
      */
     public Uni<RuleResult> executeRule(String ruleText, Map<String, String> inputs, List<String> outputs,
             RuleOptions opts) {

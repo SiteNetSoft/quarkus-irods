@@ -2,6 +2,7 @@ package org.sitenetsoft.quarkus.irods.client.pool;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.Duration;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.sitenetsoft.quarkus.irods.client.IrodsAuthenticationException;
 import org.sitenetsoft.quarkus.irods.client.IrodsAuthenticator;
+import org.sitenetsoft.quarkus.irods.client.IrodsConnectionException;
 import org.sitenetsoft.quarkus.irods.client.IrodsCredentials;
 import org.sitenetsoft.quarkus.irods.client.IrodsCredentials.Password;
 import org.sitenetsoft.quarkus.irods.client.codec.PiCodec;
@@ -100,6 +102,63 @@ class IrodsConnectorTest {
         connect().disconnect().await().indefinitely();
         assertThat(fake.logins).containsExactly("password", "password", "token:tok-2");
         assertThat(authenticatorCalls).hasValue(2);
+    }
+
+    @Test
+    void tokenRefusedWithAuthenticationErrorFallsBackToAuthenticator() throws Exception {
+        connect().disconnect().await().indefinitely();
+        fake.validTokens.clear();
+        fake.tokenRefusedStatus = -178000; // AUTHENTICATION_ERROR, as iRODS 5.1 answers
+
+        IrodsConnection conn = connect();
+
+        assertThat(fake.logins).containsExactly("password", "password");
+        assertThat(authenticatorCalls).hasValue(2);
+        conn.disconnect().await().indefinitely();
+    }
+
+    /** A connector whose connect timeout (which also bounds the login) is 300 ms. */
+    private IrodsConnector shortTimeoutConnector() {
+        IrodsAuthenticator authenticator = () -> Uni.createFrom().deferred(() -> credentials);
+        return new IrodsConnector(vertx, fake.optionsBuilder().connectTimeout(Duration.ofMillis(300)).build(),
+                new PiCodec(), authenticator);
+    }
+
+    private static Throwable connectFailure(IrodsConnector c) {
+        try {
+            c.connect().subscribeAsCompletionStage().get(5, TimeUnit.SECONDS);
+        } catch (ExecutionException e) {
+            return e.getCause();
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+        throw new AssertionError("expected connect to fail");
+    }
+
+    @Test
+    void loginThatGetsNoAnswerIsBoundedByTheConnectTimeout() throws Exception {
+        fake.authHangs = true;
+        IrodsConnector c = shortTimeoutConnector();
+        try {
+            assertThat(connectFailure(c)).isInstanceOf(IrodsConnectionException.class)
+                    .hasMessageContaining("Login");
+            // The half-logged-in connection is closed, not left behind.
+            assertThat(fake.server.awaitClientClosed()).isTrue();
+        } finally {
+            c.close().subscribeAsCompletionStage().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void authenticatorThatNeverAnswersIsBoundedByTheConnectTimeout() throws Exception {
+        credentials = Uni.createFrom().nothing(); // e.g. a vault call that hangs
+        IrodsConnector c = shortTimeoutConnector();
+        try {
+            assertThat(connectFailure(c)).isInstanceOf(IrodsConnectionException.class);
+            assertThat(fake.server.awaitClientClosed()).isTrue();
+        } finally {
+            c.close().subscribeAsCompletionStage().get(5, TimeUnit.SECONDS);
+        }
     }
 
     @Test

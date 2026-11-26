@@ -97,14 +97,16 @@ public final class ParallelWriter {
      * @param source the bytes of one range, asked once per range
      * @param streams the most streams (connections) to use; checked by the caller
      * @param resource the resource to create the object on (DEST_RESC_NAME), or null
+     * @param defaultResource used when {@code resource} is null (DEF_RESC_NAME), or null for the
+     *            server's default
      * @param computeChecksum have the server compute the checksum when the primary closes
      */
     public static Uni<WriteResult> write(IrodsPool pool, ObjectMapper json, String logicalPath, long size,
             Function<Range, Multi<Buffer>> source, int streams, int chunkSize, String resource,
-            boolean computeChecksum) {
+            String defaultResource, boolean computeChecksum) {
         return Uni.createFrom().deferred(() -> {
             Run run = new Run(json, logicalPath, size, ranges(size, streams), source, chunkSize, resource,
-                    computeChecksum);
+                    defaultResource, computeChecksum);
             AtomicReference<Cancellable> inner = new AtomicReference<>();
             return Uni.createFrom().<WriteResult>emitter(emitter -> inner.set(
                     pool.withConnections(run.ranges.size(), run::start).subscribe().with(emitter::complete,
@@ -131,6 +133,7 @@ public final class ParallelWriter {
         private final Function<Range, Multi<Buffer>> source;
         private final int chunkSize;
         private final String resource;
+        private final String defaultResource;
         private final boolean computeChecksum;
 
         /** Every stream that got opened, primary first; all must be closed one way or another. */
@@ -142,7 +145,7 @@ public final class ParallelWriter {
         private boolean cancelled;
 
         Run(ObjectMapper json, String logicalPath, long size, List<Range> ranges, Function<Range, Multi<Buffer>> source,
-                int chunkSize, String resource, boolean computeChecksum) {
+                int chunkSize, String resource, String defaultResource, boolean computeChecksum) {
             this.json = json;
             this.logicalPath = logicalPath;
             this.size = size;
@@ -150,6 +153,7 @@ public final class ParallelWriter {
             this.source = source;
             this.chunkSize = chunkSize;
             this.resource = resource;
+            this.defaultResource = defaultResource;
             this.computeChecksum = computeChecksum;
         }
 
@@ -191,9 +195,14 @@ public final class ParallelWriter {
             Kvp keywords = new Kvp();
             if (resource != null) {
                 keywords.put(Keywords.DEST_RESC_NAME, resource);
+            } else if (defaultResource != null) {
+                keywords.put(Keywords.DEF_RESC_NAME, defaultResource);
             }
+            // No resource named: a whole-object put, so an existing object is overwritten in its
+            // existing replica, never given a second one (see IrodsDataObjectStream.PUT_OPR).
+            int oprType = resource == null ? IrodsDataObjectStream.PUT_OPR : IrodsDataObjectStream.NO_OPR_TYPE;
             return IrodsDataObjectStream.openBorrowed(conn, json, logicalPath, OpenMode.WRITE_TRUNCATE,
-                    keywords.build()).invoke(this::remember);
+                    keywords.build(), oprType).invoke(this::remember);
         }
 
         /**
@@ -220,7 +229,8 @@ public final class ParallelWriter {
                         .put(Keywords.REPLICA_TOKEN, primary.replicaToken())
                         .put(Keywords.REPL_NUM, String.valueOf(primary.replicaNumber()));
                 opens.add(IrodsDataObjectStream.openBorrowed(connections.get(i), json, logicalPath,
-                        OpenMode.READ_WRITE, keywords.build()).invoke(this::remember));
+                        OpenMode.READ_WRITE, keywords.build(), IrodsDataObjectStream.NO_OPR_TYPE)
+                        .invoke(this::remember));
             }
             return Uni.join().all(opens).andCollectFailures()
                     // andCollectFailures wraps several failures in a CompositeException; report the first.

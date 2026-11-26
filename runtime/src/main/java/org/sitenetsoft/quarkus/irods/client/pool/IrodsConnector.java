@@ -2,15 +2,20 @@ package org.sitenetsoft.quarkus.irods.client.pool;
 
 import java.util.function.Function;
 
+import java.util.List;
+
+import org.irods.irods4j.low_level.api.IRODSErrorCodes;
 import org.sitenetsoft.quarkus.irods.client.IrodsAuthenticationException;
 import org.sitenetsoft.quarkus.irods.client.IrodsAuthenticator;
 import org.sitenetsoft.quarkus.irods.client.IrodsClientOptions;
+import org.sitenetsoft.quarkus.irods.client.IrodsConnectionException;
 import org.sitenetsoft.quarkus.irods.client.auth.AuthFlow;
 import org.sitenetsoft.quarkus.irods.client.auth.AuthResult;
 import org.sitenetsoft.quarkus.irods.client.auth.DerivedCredential;
 import org.sitenetsoft.quarkus.irods.client.codec.PiCodec;
 import org.sitenetsoft.quarkus.irods.client.connection.Handshake;
 import org.sitenetsoft.quarkus.irods.client.connection.IrodsConnection;
+import org.sitenetsoft.quarkus.irods.client.internal.ErrorMapping;
 
 import io.smallrye.mutiny.Uni;
 import io.vertx.core.Context;
@@ -25,6 +30,12 @@ import io.vertx.core.net.NetClient;
  * login and after the derived credential stopped working. If the derived credential is refused
  * ({@link IrodsAuthenticationException}), the cache is cleared and the login is repeated on a
  * fresh connection with credentials from the authenticator; a failure then propagates.
+ * <p>
+ * Time limits: the handshake is bounded by {@code connectTimeout} (in {@link Handshake}), and
+ * so is the login after it, separately: the authenticator's {@code credentials()} call plus the
+ * authentication round trips. A server that accepts the TCP connection but never answers the
+ * login, or an authenticator that never answers, then fails the connect with
+ * {@link IrodsConnectionException} instead of keeping a pool slot reserved forever.
  * <p>
  * TLS: the one NetClient shared by all connections is built here from
  * {@link Handshake#netClientOptions}, never passed in, so the pool cannot be handed a client with
@@ -89,10 +100,19 @@ public final class IrodsConnector {
         // (parallel transfers use several at once).
         return Handshake.connect(netClient, options, codec, EventLoops.newContext(vertx))
                 .flatMap(conn -> Uni.createFrom().deferred(() -> login.apply(conn))
+                        // The timeout cancels the login; onFailure below then disconnects, which
+                        // also fails any authentication request still waiting for its reply.
+                        .ifNoItem().after(options.connectTimeout()).failWith(this::loginTimedOut)
                         .invoke(result -> result.derived().ifPresent(d -> derived = d))
                         .replaceWith(conn)
                         .onFailure().call(error -> conn.disconnect())
                         // Cancelled during login (e.g. the pool closed): nobody gets this connection.
                         .onCancellation().invoke(conn::markBroken));
+    }
+
+    private IrodsConnectionException loginTimedOut() {
+        int code = IRODSErrorCodes.SYS_SOCK_READ_TIMEDOUT;
+        return new IrodsConnectionException(code, ErrorMapping.codeName(code), "Login to " + options.host() + ":"
+                + options.port() + " timed out after " + options.connectTimeout(), List.of());
     }
 }

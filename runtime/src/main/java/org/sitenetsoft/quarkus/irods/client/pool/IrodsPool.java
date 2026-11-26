@@ -110,8 +110,9 @@ public final class IrodsPool {
 
     /**
      * Runs {@code fn} with one connection and releases it however {@code fn} ends (item, failure
-     * or cancellation). If {@code fn} fails with an {@link IrodsConnectionException}, or the
-     * connection is no longer usable, the connection is evicted instead of returned.
+     * or cancellation). If {@code fn} fails with an {@link IrodsConnectionException}, is
+     * cancelled, or the connection is no longer usable, the connection is evicted instead of
+     * returned.
      */
     public <T> Uni<T> withConnection(Function<IrodsConnection, Uni<T>> fn) {
         return withConnections(1, connections -> fn.apply(connections.get(0)));
@@ -119,7 +120,10 @@ public final class IrodsPool {
 
     /**
      * Runs {@code fn} with {@code n} connections, acquired all at once (all or nothing), and
-     * releases them however {@code fn} ends. Fails right away with
+     * releases them however {@code fn} ends. A cancelled {@code fn} (for example the caller's own
+     * timeout) evicts its connections: a request of it may still be on the wire, and if the
+     * server never answers, the next borrower's request would wait behind it forever. Opening a
+     * new connection is cheap next to that. Fails right away with
      * {@link IllegalArgumentException} if {@code n} is below 1 or above {@code maxSize}: such a
      * request could never be served.
      */
@@ -134,8 +138,9 @@ public final class IrodsPool {
                     .flatMap(entries -> Uni.createFrom().deferred(() -> fn.apply(connectionsOf(entries))))
                     // The outermost step, so it runs exactly once whatever happens and wherever
                     // a cancellation arrives; endLease sorts out what the lease holds by then.
+                    // Evict on a connection failure, and on cancellation (see the javadoc).
                     .onTermination().invoke((item, failure, cancelled) -> endLease(lease,
-                            failure instanceof IrodsConnectionException));
+                            cancelled || failure instanceof IrodsConnectionException));
         });
     }
 

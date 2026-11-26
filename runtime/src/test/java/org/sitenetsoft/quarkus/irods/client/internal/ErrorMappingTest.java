@@ -33,6 +33,14 @@ class ErrorMappingTest {
     }
 
     @Test
+    void authenticationErrorIsAuthentication() {
+        // iRODS 5.1 refuses a bad irods-scheme password or session token with AUTHENTICATION_ERROR.
+        IrodsException e = ErrorMapping.toException(-178000, null);
+        assertThat(e).isInstanceOf(IrodsAuthenticationException.class);
+        assertThat(e.codeName()).isEqualTo("AUTHENTICATION_ERROR");
+    }
+
+    @Test
     void notFoundCodes() {
         for (int code : new int[] { -358000, -310000, -814000, -817000 }) {
             assertThat(ErrorMapping.toException(code, null)).as("code %d", code)

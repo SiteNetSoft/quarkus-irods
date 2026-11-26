@@ -106,6 +106,27 @@ class RealServerSmokeTest {
         }
     }
 
+    /**
+     * An expired or revoked session token must surface as IrodsAuthenticationException: that is
+     * what makes the connector forget it and log in again with the authenticator (I2). The 5.1.0
+     * server refuses it with AUTHENTICATION_ERROR (-178000).
+     */
+    @Test
+    @EnabledIf("irods51")
+    void bogusSessionTokenIsAuthenticationException() {
+        IrodsClientOptions o = IrodsServerFixture.tlsOptions().build();
+        IrodsConnection conn = Handshake.connect(vertx, o, new PiCodec()).await().atMost(TIMEOUT);
+        try {
+            assertThatThrownBy(() -> AuthFlow.authenticate(conn, AuthScheme.IRODS,
+                    new IrodsCredentials.SessionToken("not-a-real-session-token"), o).await().atMost(TIMEOUT))
+                    .isInstanceOfSatisfying(IrodsAuthenticationException.class,
+                            e -> assertThat(e.code()).isEqualTo(-178000));
+            assertThat(conn.info().loggedIn()).isFalse();
+        } finally {
+            conn.disconnect().await().atMost(TIMEOUT);
+        }
+    }
+
     static boolean irods51() {
         return IrodsServerFixture.releasePrefix().equals("rods5.1");
     }

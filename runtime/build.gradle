@@ -16,7 +16,9 @@ dependencies {
     compileOnly 'io.quarkus:quarkus-smallrye-health'
     compileOnly 'io.quarkus:quarkus-micrometer'
 
-    implementation('org.irods:irods4j:0.8.0') {
+    // api, not implementation: public types expose irods4j (IrodsReply.error is an RError_PI, the
+    // low-level request takes packing-instruction objects), so consumers need it to compile.
+    api('org.irods:irods4j:0.8.0') {
         exclude group: 'org.apache.logging.log4j', module: 'log4j-core'
     }
 

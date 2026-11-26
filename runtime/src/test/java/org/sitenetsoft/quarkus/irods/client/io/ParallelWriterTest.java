@@ -137,7 +137,7 @@ class ParallelWriterTest {
     }
 
     private Uni<WriteResult> write(long size, Function<Range, Multi<Buffer>> source, int streams) {
-        return ParallelWriter.write(pool, codec.json(), PATH, size, source, streams, CHUNK, null, false);
+        return ParallelWriter.write(pool, codec.json(), PATH, size, source, streams, CHUNK, null, null, false);
     }
 
     private static Multi<Buffer> zeros(Range range) {

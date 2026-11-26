@@ -182,7 +182,21 @@ class IrodsConnectionTest {
         IrodsReply reply = await(conn.request(1, null, Buffer.buffer()).subscribeAsCompletionStage());
 
         assertThat(server.received().get(0).body().length()).isZero();
-        assertThatThrownBy(() -> reply.body(INT_PI.class)).isInstanceOf(IllegalStateException.class);
+        // Typed, so callers that catch IrodsException see it (M5).
+        assertThatThrownBy(() -> reply.body(INT_PI.class)).isInstanceOf(IrodsException.class)
+                .hasMessageContaining("no body");
+    }
+
+    @Test
+    void unparseableBodyIsIrodsException() throws Exception {
+        server.onFrame(f -> List.of(server.replyWithRawBody(0, Buffer.buffer("<INT_PI><myInt>not xml"))));
+        conn = server.connectRaw();
+
+        IrodsReply reply = await(request(1));
+
+        assertThatThrownBy(() -> reply.body(INT_PI.class))
+                .isInstanceOfSatisfying(IrodsException.class,
+                        e -> assertThat(e.codeName()).isEqualTo("SYS_INTERNAL_ERR"));
     }
 
     @Test
@@ -296,5 +310,132 @@ class IrodsConnectionTest {
         assertThat(conn.isUsable()).isFalse();
         Thread.sleep(100);
         assertThat(server.received()).hasSize(1);
+    }
+
+    // ---- Server-to-client sentinel statuses (C1) ---------------------------------------------
+
+    /** SYS_SVR_TO_CLI_COLL_STAT: "progress, more to come; acknowledge me". */
+    private static final int COLL_STAT = 99999996;
+    /** SYS_CLI_TO_SVR_COLL_STAT_REPLY: the client's 4-byte acknowledgement. */
+    private static final int COLL_STAT_ACK = 99999997;
+
+    /** Answers the request with {@code progressReplies} progress replies, then a final reply of 0. */
+    private void scriptCollectionProgress(int progressReplies) {
+        var left = new java.util.concurrent.atomic.AtomicInteger(progressReplies);
+        server.onFrame(f -> {
+            if (f.header().intInfo != 1) {
+                return List.of(server.reply(f.header().intInfo, intPi(f.header().intInfo)));
+            }
+            left.decrementAndGet();
+            server.expectRawInt();
+            return List.of(server.reply(COLL_STAT, null));
+        });
+        server.onRawInt(ack -> {
+            if (left.getAndDecrement() > 0) {
+                server.expectRawInt();
+                return List.of(server.reply(COLL_STAT, null));
+            }
+            return List.of(server.reply(0, null));
+        });
+    }
+
+    @Test
+    void collectionProgressRepliesAreAcknowledgedUntilTheFinalReply() throws Exception {
+        scriptCollectionProgress(3);
+        conn = server.connectRaw();
+
+        IrodsReply reply = await(conn.requestWithCollectionProgress(1, intPi(1), Buffer.buffer())
+                .subscribeAsCompletionStage());
+
+        assertThat(reply.intInfo()).isZero();
+        // One bare big-endian 99999997 per progress reply, nothing else.
+        assertThat(server.rawInts()).containsExactly(COLL_STAT_ACK, COLL_STAT_ACK, COLL_STAT_ACK);
+        // The connection is still in step: the next request gets its own reply.
+        assertThat(await(request(2)).intInfo()).isEqualTo(2);
+        assertThat(conn.isUsable()).isTrue();
+    }
+
+    @Test
+    void progressLoopContinuesAfterTheCallerCancelled() throws Exception {
+        // The server pauses before the final reply, long after the caller gave up.
+        server.onFrame(f -> {
+            if (f.header().intInfo != 1) {
+                return List.of(server.reply(f.header().intInfo, intPi(f.header().intInfo)));
+            }
+            server.expectRawInt();
+            return List.of(server.reply(COLL_STAT, null));
+        });
+        server.onRawInt(ack -> {
+            vertx.setTimer(200, id -> server.push(server.reply(0, null)));
+            return List.of();
+        });
+        conn = server.connectRaw();
+
+        var first = conn.requestWithCollectionProgress(1, intPi(1), Buffer.buffer())
+                .ifNoItem().after(Duration.ofMillis(50)).fail()
+                .subscribeAsCompletionStage();
+        var second = request(2);
+
+        assertThat(failureOf(first)).isInstanceOf(TimeoutException.class);
+        assertThat(await(second).intInfo()).isEqualTo(2);
+        assertThat(server.rawInts()).containsExactly(COLL_STAT_ACK);
+        assertThat(conn.isUsable()).isTrue();
+    }
+
+    @Test
+    void collectionProgressToAPlainRequestFailsClosed() throws Exception {
+        server.onFrame(f -> List.of(server.reply(COLL_STAT, null)));
+        conn = server.connectRaw();
+
+        var first = request(1);
+        var queued = request(2);
+
+        assertThat(failureOf(first)).isInstanceOf(IrodsConnectionException.class);
+        assertThat(failureOf(queued)).isInstanceOf(IrodsConnectionException.class);
+        assertThat(conn.isUsable()).isFalse();
+        assertThat(server.awaitClientClosed()).isTrue();
+        assertThat(server.received()).hasSize(1);
+    }
+
+    @Test
+    void everySentinelStatusFailsClosedByDefault() {
+        for (int status = 99999990; status <= 99999999; status++) {
+            int sentinel = status;
+            server.onFrame(f -> List.of(server.reply(sentinel, null)));
+            conn = server.connectRaw();
+
+            assertThat(failureOf(request(1))).as("status %d", sentinel)
+                    .isInstanceOf(IrodsConnectionException.class);
+            assertThat(conn.isUsable()).as("status %d", sentinel).isFalse();
+        }
+    }
+
+    @Test
+    void clientSideMicroserviceRequestFailsClosedWithATypedError() {
+        server.onFrame(f -> List.of(server.reply(99999995, null))); // SYS_SVR_TO_CLI_MSI_REQUEST
+        conn = server.connectRaw();
+
+        Throwable t = failureOf(request(1));
+
+        assertThat(t).isInstanceOfSatisfying(IrodsConnectionException.class, e -> {
+            assertThat(e.code()).isEqualTo(-45000); // SYS_SVR_TO_CLI_MSI_NO_EXIST
+            assertThat(e.getMessage()).contains("client-side microservice");
+        });
+        assertThat(conn.isUsable()).isFalse();
+    }
+
+    @Test
+    void otherSentinelDuringProgressLoopFailsClosed() {
+        server.onFrame(f -> {
+            server.expectRawInt();
+            return List.of(server.reply(COLL_STAT, null));
+        });
+        server.onRawInt(ack -> List.of(server.reply(99999995, null)));
+        conn = server.connectRaw();
+
+        var first = conn.requestWithCollectionProgress(1, intPi(1), Buffer.buffer()).subscribeAsCompletionStage();
+
+        assertThat(failureOf(first)).isInstanceOf(IrodsConnectionException.class);
+        assertThat(conn.isUsable()).isFalse();
     }
 }

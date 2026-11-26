@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 
 import org.irods.irods4j.low_level.protocol.packing_instructions.MsgHeader_PI;
 import org.irods.irods4j.low_level.protocol.packing_instructions.RError_PI;
@@ -44,6 +45,11 @@ public final class FakeIrodsServer {
     private final FrameEncoder encoder = new FrameEncoder(codec);
     private final List<IrodsFrame> received = new CopyOnWriteArrayList<>();
     private volatile Function<IrodsFrame, List<Buffer>> responder = f -> List.of();
+    /** Bare 4-byte ints received from the client (the collection-progress ack), in order. */
+    private final List<Integer> rawInts = new CopyOnWriteArrayList<>();
+    /** How many bare 4-byte ints the client is expected to send before its next frame. */
+    private volatile int rawIntsExpected;
+    private volatile IntFunction<List<Buffer>> rawIntResponder = i -> List.of();
     private volatile NetSocket client;
     private volatile Promise<Void> accepted = Promise.promise();
     private volatile Promise<Void> clientClosed = Promise.promise();
@@ -74,7 +80,43 @@ public final class FakeIrodsServer {
         Promise<Void> closed = clientClosed;
         socket.closeHandler(v -> closed.tryComplete());
         accepted.tryComplete();
-        socket.handler(frameDecoder(socket));
+        socket.handler(new RawIntsThenFrames(socket, frameDecoder(socket)));
+    }
+
+    /**
+     * Normally passes every byte to the frame decoder. While {@link #expectRawInt()} was called,
+     * it first reads bare 4-byte big-endian ints (how a client acknowledges an iRODS
+     * collection-progress reply) and answers each with {@link #onRawInt}.
+     */
+    private final class RawIntsThenFrames implements Handler<Buffer> {
+        private final NetSocket socket;
+        private final FrameDecoder frames;
+        private Buffer pending = Buffer.buffer();
+
+        RawIntsThenFrames(NetSocket socket, FrameDecoder frames) {
+            this.socket = socket;
+            this.frames = frames;
+        }
+
+        @Override
+        public void handle(Buffer chunk) {
+            pending.appendBuffer(chunk);
+            while (rawIntsExpected > 0 && pending.length() >= 4) {
+                int value = pending.getInt(0);
+                pending = pending.getBuffer(4, pending.length());
+                rawIntsExpected--;
+                rawInts.add(value);
+                for (Buffer out : rawIntResponder.apply(value)) {
+                    socket.write(out);
+                }
+            }
+            if (rawIntsExpected > 0 || pending.length() == 0) {
+                return;
+            }
+            Buffer rest = pending;
+            pending = Buffer.buffer();
+            frames.handle(rest);
+        }
     }
 
     private FrameDecoder frameDecoder(NetSocket socket) {
@@ -133,6 +175,22 @@ public final class FakeIrodsServer {
         return this;
     }
 
+    /** Makes the server read the client's next 4 bytes as a bare int instead of a frame. */
+    public void expectRawInt() {
+        rawIntsExpected++;
+    }
+
+    /** Sets what to write back after each bare int (see {@link #expectRawInt()}). */
+    public FakeIrodsServer onRawInt(IntFunction<List<Buffer>> responder) {
+        this.rawIntResponder = responder;
+        return this;
+    }
+
+    /** The bare ints received so far. */
+    public List<Integer> rawInts() {
+        return rawInts;
+    }
+
     /** Writes raw bytes to the connected client at any time (for delayed replies). */
     public void push(Buffer raw) {
         client.write(raw);
@@ -157,6 +215,12 @@ public final class FakeIrodsServer {
     public Buffer replyWithBytes(int intInfo, Buffer bytes) {
         Buffer empty = Buffer.buffer();
         return encoder.encode(IrodsFrame.of("RODS_API_REPLY", intInfo, empty, empty, bytes));
+    }
+
+    /** An encoded RODS_API_REPLY frame whose body is {@code rawBody} as is (e.g. malformed XML). */
+    public Buffer replyWithRawBody(int intInfo, Buffer rawBody) {
+        Buffer empty = Buffer.buffer();
+        return encoder.encode(IrodsFrame.of("RODS_API_REPLY", intInfo, rawBody, empty, empty));
     }
 
     /** An encoded header-only frame of any type (e.g. a wrong reply type). */

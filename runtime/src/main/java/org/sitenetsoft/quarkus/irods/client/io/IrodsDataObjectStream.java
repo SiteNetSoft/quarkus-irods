@@ -52,6 +52,16 @@ public final class IrodsDataObjectStream {
     public static final int SEEK_CUR = 1;
     public static final int SEEK_END = 2;
 
+    /** DataObjInp_PI.oprType for an ordinary open (the server decides from the open flags). */
+    public static final int NO_OPR_TYPE = 0;
+    /**
+     * DataObjInp_PI.oprType PUT_OPR (1, iRODS dataObjInpOut.h): "this open replaces the whole data
+     * object". For an object that already exists, the server then writes one of its existing
+     * replicas instead of creating a new replica on the resource it resolves for a create (which
+     * would leave two replicas with different content). The icommands' iput sends it.
+     */
+    public static final int PUT_OPR = 1;
+
     private final IrodsConnection conn;
     /** Gives the connection back after the close (a no-op for a borrowed connection). */
     private final Runnable release;
@@ -89,8 +99,15 @@ public final class IrodsDataObjectStream {
      */
     public static Uni<IrodsDataObjectStream> open(Uni<PooledConnection> acquire, ObjectMapper json, String logicalPath,
             OpenMode mode, KeyValPair_PI keywords, Executor deliverOn) {
+        return open(acquire, json, logicalPath, mode, keywords, NO_OPR_TYPE, deliverOn);
+    }
+
+    /** As above, with an explicit DataObjInp_PI.oprType ({@link #NO_OPR_TYPE} or {@link #PUT_OPR}). */
+    public static Uni<IrodsDataObjectStream> open(Uni<PooledConnection> acquire, ObjectMapper json, String logicalPath,
+            OpenMode mode, KeyValPair_PI keywords, int oprType, Executor deliverOn) {
         Uni<IrodsDataObjectStream> work = acquire
-                .flatMap(pooled -> openOn(pooled.connection(), pooled::release, json, logicalPath, mode, keywords));
+                .flatMap(pooled -> openOn(pooled.connection(), pooled::release, json, logicalPath, mode, keywords,
+                        oprType));
         return HandOff.handOff(work, deliverOn, stream -> {
             if (mode == OpenMode.READ) {
                 stream.close(false, false, false).subscribe().with(ignored -> {
@@ -112,13 +129,13 @@ public final class IrodsDataObjectStream {
      * and must close the stream it gets.
      */
     static Uni<IrodsDataObjectStream> openBorrowed(IrodsConnection conn, ObjectMapper json, String logicalPath,
-            OpenMode mode, KeyValPair_PI keywords) {
+            OpenMode mode, KeyValPair_PI keywords, int oprType) {
         return openOn(conn, () -> {
-        }, json, logicalPath, mode, keywords);
+        }, json, logicalPath, mode, keywords, oprType);
     }
 
     private static Uni<IrodsDataObjectStream> openOn(IrodsConnection conn, Runnable release, ObjectMapper json,
-            String logicalPath, OpenMode mode, KeyValPair_PI keywords) {
+            String logicalPath, OpenMode mode, KeyValPair_PI keywords, int oprType) {
         DataObjInp_PI input = new DataObjInp_PI();
         input.objPath = logicalPath;
         // Mode of a newly created physical file (rw for the server's service account only), and
@@ -126,6 +143,7 @@ public final class IrodsDataObjectStream {
         input.createMode = 0600;
         input.dataSize = -1;
         input.openFlags = mode.flags();
+        input.oprType = oprType;
         input.KeyValPair_PI = keywords;
         return conn.request(ApiNumbers.REPLICA_OPEN, input, Buffer.buffer())
                 // The open failed: nothing is open on the server, so the connection simply goes
@@ -140,8 +158,9 @@ public final class IrodsDataObjectStream {
                         JsonNode replicaNumber = info.path("data_object_info").path("replica_number");
                         if (!replicaNumber.isIntegralNumber() || !replicaNumber.canConvertToInt()) {
                             // Fail closed: a missing number must not silently become replica 0.
-                            throw protocolError("The replica open reply has no data_object_info.replica_number: "
-                                    + reply.body(BinBytesBuf_PI.class).buf);
+                            // The reply itself is left out of the message: its replica_token
+                            // grants write access to the open replica and must not reach logs.
+                            throw protocolError("The replica open reply has no data_object_info.replica_number", null);
                         }
                         return new IrodsDataObjectStream(conn, release, json, reply.intInfo(), replicaNumber.asInt(),
                                 info.path("replica_token").asText(null));
@@ -150,7 +169,9 @@ public final class IrodsDataObjectStream {
                         // connection, which makes the server agent close the descriptor.
                         conn.markBroken();
                         release.run();
-                        throw e;
+                        // Always an IrodsException, so callers that catch IrodsException see it.
+                        throw e instanceof IrodsException ie ? ie
+                                : protocolError("Cannot read the replica open reply", e);
                     }
                 });
     }
@@ -284,7 +305,7 @@ public final class IrodsDataObjectStream {
      * HIERARCHY_ERROR. Use it for a write you opened with {@code IrodsClient.open}; for a read,
      * a plain {@link #close} is enough.
      */
-    void abandon() {
+    public void abandon() {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
@@ -344,16 +365,21 @@ public final class IrodsDataObjectStream {
         return new IrodsException(code, ErrorMapping.codeName(code), message, List.of());
     }
 
-    private static IrodsException protocolError(String message) {
+    private static IrodsException protocolError(String message, Throwable cause) {
         int code = IRODSErrorCodes.SYS_INTERNAL_ERR;
-        return new IrodsException(code, ErrorMapping.codeName(code), message, List.of());
+        var e = new IrodsException(code, ErrorMapping.codeName(code), message, List.of());
+        if (cause != null) {
+            e.initCause(cause);
+        }
+        return e;
     }
 
     private static JsonNode readJson(ObjectMapper json, String text) {
         try {
             return json.readTree(text);
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Cannot parse the replica open reply", e);
+            // Jackson's message may quote the text, which holds the replica_token: keep it out.
+            throw protocolError("Cannot parse the replica open reply as JSON", null);
         }
     }
 

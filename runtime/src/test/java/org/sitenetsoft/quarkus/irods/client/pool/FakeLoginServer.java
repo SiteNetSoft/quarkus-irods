@@ -42,6 +42,8 @@ final class FakeLoginServer {
     final Set<String> validTokens = ConcurrentHashMap.newKeySet();
     /** "password" or "token:&lt;value&gt;" for every successful login, in order. */
     final List<String> logins = new CopyOnWriteArrayList<>();
+    /** The status a refused session token gets; iRODS 5.1 answers AUTHENTICATION_ERROR (-178000). */
+    volatile int tokenRefusedStatus = -826000; // CAT_INVALID_AUTHENTICATION
     private final AtomicInteger tokens = new AtomicInteger();
     /** The previous auth operation; frames arrive one at a time, on the server's event loop. */
     private volatile String lastOperation = "";
@@ -51,10 +53,17 @@ final class FakeLoginServer {
         server.onFrame(this::respond);
     }
 
+    /** While true, authentication requests get no answer at all (a hung agent or catalog). */
+    volatile boolean authHangs;
+
     IrodsClientOptions options() {
+        return optionsBuilder().build();
+    }
+
+    IrodsClientOptions.Builder optionsBuilder() {
         return IrodsClientOptions.builder().host("localhost").port(server.port())
                 .zone("tempZone").username("rods").negotiation(Negotiation.REFUSE)
-                .authScheme(AuthScheme.IRODS).allowInsecureIrodsScheme(true).build();
+                .authScheme(AuthScheme.IRODS).allowInsecureIrodsScheme(true);
     }
 
     void close() {
@@ -87,6 +96,9 @@ final class FakeLoginServer {
     }
 
     private List<Buffer> authenticate(IrodsFrame f) throws Exception {
+        if (authHangs) {
+            return List.of();
+        }
         ObjectNode ctx = (ObjectNode) JSON.readTree(CODEC.fromXml(f.body(), BinBytesBuf_PI.class).buf);
         String operation = ctx.get("next_operation").asText();
         boolean afterPassword = "server_auth_with_password".equals(lastOperation);
@@ -109,7 +121,7 @@ final class FakeLoginServer {
             case "server_auth_with_session_token" -> {
                 String token = ctx.path("session_token").asText();
                 if (!validTokens.contains(token)) {
-                    return List.of(server.reply(-826000, null));
+                    return List.of(server.reply(tokenRefusedStatus, null));
                 }
                 if (!afterPassword) {
                     logins.add("token:" + token); // a login with a cached token, not the end of a password login

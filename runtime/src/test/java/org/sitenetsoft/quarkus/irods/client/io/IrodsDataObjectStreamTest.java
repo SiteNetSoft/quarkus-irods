@@ -52,6 +52,8 @@ class IrodsDataObjectStreamTest {
 
     /** The JSON the fake answers an open with. */
     private volatile String openInfo = GOOD_OPEN_INFO;
+    /** When set, the fake answers an open with success but no body at all. */
+    private volatile boolean openReplyWithoutBody;
     /** When set, the fake keeps the open reply in heldReply instead of sending it. */
     private volatile boolean holdOpenReply;
     private final AtomicReference<Buffer> heldReply = new AtomicReference<>();
@@ -90,6 +92,9 @@ class IrodsDataObjectStreamTest {
         }
         return switch (frame.header().intInfo) {
             case ApiNumbers.REPLICA_OPEN -> {
+                if (openReplyWithoutBody) {
+                    yield List.of(server.reply(3, null));
+                }
                 BinBytesBuf_PI info = new BinBytesBuf_PI();
                 info.buf = openInfo;
                 info.buflen = info.buf.length();
@@ -255,5 +260,52 @@ class IrodsDataObjectStreamTest {
                 .isInstanceOf(IrodsException.class);
 
         stream.close(false, false, false).await().atMost(Duration.ofSeconds(5));
+    }
+
+    @Test
+    void openFailureMessageDoesNotCarryTheReplicaToken() throws Exception {
+        // The token grants write access to the open replica: it must not end up in logs.
+        openInfo = "{\"replica_token\":\"secret-token-123\",\"data_object_info\":{}}";
+
+        assertThatThrownBy(() -> open(null).await().atMost(Duration.ofSeconds(5)))
+                .isInstanceOf(IrodsException.class)
+                .hasMessageContaining("replica_number")
+                .hasMessageNotContaining("secret-token-123");
+    }
+
+    @Test
+    void unparseableOpenReplyFailsWithIrodsExceptionAndDropsTheConnection() throws Exception {
+        openInfo = "this is not JSON {";
+
+        assertThatThrownBy(() -> open(null).await().atMost(Duration.ofSeconds(5)))
+                .isInstanceOfSatisfying(IrodsException.class,
+                        e -> assertThat(e.codeName()).isEqualTo("SYS_INTERNAL_ERR"));
+        awaitTrue(() -> pool.stats().active() == 0, "the release");
+        assertThat(pool.stats().idle()).isZero();
+        assertThat(server.awaitClientClosed()).isTrue();
+    }
+
+    @Test
+    void openReplyWithoutBodyFailsWithIrodsException() throws Exception {
+        openReplyWithoutBody = true;
+
+        assertThatThrownBy(() -> open(null).await().atMost(Duration.ofSeconds(5)))
+                .isInstanceOfSatisfying(IrodsException.class,
+                        e -> assertThat(e.codeName()).isEqualTo("SYS_INTERNAL_ERR"));
+        assertThat(server.awaitClientClosed()).isTrue();
+    }
+
+    @Test
+    void abandonIsPublicAndDropsTheConnectionWithoutAClose() throws Exception {
+        // Low-level users need it: a close with all flags false would leave the replica locked (R10).
+        assertThat(java.lang.reflect.Modifier.isPublic(
+                IrodsDataObjectStream.class.getDeclaredMethod("abandon").getModifiers())).isTrue();
+
+        IrodsDataObjectStream stream = open(null).await().atMost(Duration.ofSeconds(5));
+        stream.abandon();
+
+        assertAbandonedAndEvicted();
+        assertThatThrownBy(() -> stream.write(Buffer.buffer("x")).await().atMost(Duration.ofSeconds(5)))
+                .isInstanceOf(IllegalStateException.class);
     }
 }

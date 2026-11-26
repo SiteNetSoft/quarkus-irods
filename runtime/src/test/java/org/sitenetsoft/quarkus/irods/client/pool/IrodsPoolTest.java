@@ -52,8 +52,12 @@ class IrodsPoolTest {
     /** connectRaw blocks, so the stub connector runs it here, one at a time, off the event loop. */
     private final ExecutorService connectThread = Executors.newSingleThreadExecutor();
     private final AtomicInteger connects = new AtomicInteger();
+    /** Connects the stub connector failed on purpose (with connectFailure). */
+    private final AtomicInteger failedConnects = new AtomicInteger();
     /** When set, the stub connector fails with it instead of connecting. */
     private volatile RuntimeException connectFailure;
+    /** When set, the stub connector waits for it before connecting (an open in progress). */
+    private volatile CompletableFuture<Void> connectGate;
 
     @BeforeAll
     static void startVertx() {
@@ -84,8 +88,16 @@ class IrodsPoolTest {
     private Supplier<Uni<IrodsConnection>> stubConnector() {
         return () -> Uni.createFrom().item(() -> {
             connects.incrementAndGet();
-            if (connectFailure != null) {
-                throw connectFailure;
+            // Whether this connect fails is decided when it starts, so a test may reset
+            // connectFailure while this connect still waits at the gate.
+            RuntimeException failure = connectFailure;
+            CompletableFuture<Void> gate = connectGate;
+            if (gate != null) {
+                gate.join();
+            }
+            if (failure != null) {
+                failedConnects.incrementAndGet();
+                throw failure;
             }
             return server.connectRaw();
         }).runSubscriptionOn(connectThread);
@@ -407,12 +419,126 @@ class IrodsPoolTest {
         eventually(() -> pool.stats().idle() == 0);
         assertThat(pool.stats().active()).isZero();
 
-        // Cancelled while running: released too.
+        // Cancelled while running: released too, and evicted (see the next test for why).
         Cancellable running = pool.withConnection(c -> Uni.createFrom().nothing()).subscribe().with(x -> {
         });
         eventually(() -> pool.stats().active() == 1);
         running.cancel();
-        eventually(() -> pool.stats().active() == 0 && pool.stats().idle() == 1);
+        eventually(() -> pool.stats().active() == 0 && pool.stats().idle() == 0);
+    }
+
+    @Test
+    void cancelledCallEvictsItsConnectionInsteadOfPoolingIt() throws Exception {
+        pool(maxSize(1));
+        var used = new CompletableFuture<IrodsConnection>();
+        // The fake server never answers, like a hung agent: the request stays on the wire.
+        Cancellable running = pool.withConnection(c -> {
+            used.complete(c);
+            return c.request(700, null, Buffer.buffer());
+        }).subscribe().with(x -> {
+        });
+        IrodsConnection first = used.get(5, TimeUnit.SECONDS);
+        eventually(() -> pool.stats().active() == 1);
+
+        running.cancel(); // e.g. the caller's own timeout
+
+        eventually(() -> pool.stats().active() == 0);
+        assertThat(pool.stats().idle()).isZero();
+        eventually(() -> !first.isUsable());
+        // The next caller gets a fresh connection, not one stuck behind the unanswered request.
+        IrodsConnection next = await(pool.withConnection(c -> Uni.createFrom().item(c)));
+        assertThat(next).isNotSameAs(first);
+        assertThat(connects).hasValue(2);
+    }
+
+    // ------------------------------------------------------------ cancel or close while preparing (T8)
+
+    @Test
+    void cancelWhilePreparingReturnsTheNewConnectionToIdle() throws Exception {
+        pool(maxSize(1));
+        connectGate = new CompletableFuture<>();
+        Cancellable acquire = pool.acquire().subscribe().with(x -> {
+            throw new AssertionError("a cancelled acquire must not be served");
+        });
+        eventually(() -> connects.get() == 1); // the lease is PREPARING: its connection is opening
+
+        acquire.cancel();
+        connectGate.complete(null); // the open finishes after the cancel
+
+        eventually(() -> pool.stats().idle() == 1);
+        assertThat(pool.stats().active()).isZero();
+        await(pool.acquire()).release(); // the slot is usable again, no second connect
+        assertThat(connects).hasValue(1);
+    }
+
+    @Test
+    void cancelWhilePreparingWithAFailedOpenFreesTheSlot() throws Exception {
+        pool(maxSize(1));
+        connectGate = new CompletableFuture<>();
+        connectFailure = connectionError();
+        Cancellable acquire = pool.acquire().subscribe().with(x -> {
+        }, t -> {
+        });
+        eventually(() -> connects.get() == 1);
+
+        acquire.cancel();
+        connectGate.complete(null);
+        // Wait for the failed open itself; active() is 0 all along (PREPARING is not active).
+        eventually(() -> failedConnects.get() == 1);
+
+        connectFailure = null;
+        connectGate = null;
+        // A pool of one: this is served only if the failed open freed its reserved slot (if the
+        // failure is still being handed back, the acquire waits for it in the queue).
+        await(pool.acquire()).release();
+        assertThat(connects).hasValue(2); // a fresh connect: nothing from the failed open was pooled
+        assertThat(failedConnects).hasValue(1);
+    }
+
+    @Test
+    void closeWhilePreparingDisconnectsTheNewConnection() throws Exception {
+        pool(maxSize(1));
+        connectGate = new CompletableFuture<>();
+        CompletableFuture<PooledConnection> acquire = pool.acquire().subscribeAsCompletionStage();
+        eventually(() -> connects.get() == 1);
+
+        CompletableFuture<Void> closing = pool.close().subscribeAsCompletionStage();
+        connectGate.complete(null);
+
+        assertThat(failureOf(acquire)).isInstanceOf(IrodsConnectionException.class).hasMessageContaining("closed");
+        closing.get(5, TimeUnit.SECONDS);
+        assertThat(server.awaitClientClosed()).isTrue();
+        pool = null;
+    }
+
+    @Test
+    void loginThatHangsDoesNotPinThePoolSlot() throws Exception {
+        var fake = new FakeLoginServer(vertx);
+        fake.authHangs = true;
+        var connector = new IrodsConnector(vertx, fake.optionsBuilder().connectTimeout(Duration.ofMillis(300)).build(),
+                new PiCodec(), () -> Uni.createFrom().item(new Password(FakeLoginServer.PASSWORD)));
+        pool = new IrodsPool(vertx, maxSize(1), connector::connect, NO_VALIDATION);
+        try {
+            // The login gets no answer: the acquire fails once the connect timeout passes,
+            // well before the 30 s acquire timeout.
+            assertThat(failureOf(pool.acquire().subscribeAsCompletionStage()))
+                    .isInstanceOf(IrodsConnectionException.class);
+
+            // Cancelled while the login hangs: the slot is freed once the timeout passes.
+            Cancellable cancelled = pool.acquire().subscribe().with(x -> {
+            }, t -> {
+            });
+            Thread.sleep(50);
+            cancelled.cancel();
+
+            fake.authHangs = false; // the server recovers
+            await(pool.acquire()).release(); // the single slot was not leaked
+        } finally {
+            await(pool.close());
+            pool = null;
+            await(connector.close());
+            fake.close();
+        }
     }
 
     @Test

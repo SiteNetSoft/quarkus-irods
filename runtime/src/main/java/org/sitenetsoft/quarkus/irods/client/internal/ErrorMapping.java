@@ -45,7 +45,11 @@ public final class ErrorMapping {
             IRODSErrorCodes.CAT_INVALID_AUTHENTICATION, // -826000
             IRODSErrorCodes.CAT_INVALID_USER,           // -827000
             IRODSErrorCodes.CAT_PASSWORD_EXPIRED,       // -840000
-            IRODSErrorCodes.PAM_AUTH_PASSWORD_FAILED);  // -993000
+            IRODSErrorCodes.PAM_AUTH_PASSWORD_FAILED,   // -993000
+            // iRODS 5.1 refuses a bad irods-scheme password or session token with this code.
+            // It must count as an authentication failure, or the connector would not drop an
+            // expired session token and log in again with the authenticator.
+            IRODSErrorCodes.AUTHENTICATION_ERROR);      // -178000
 
     /**
      * Codes that, when the server reports them in a reply, mean the two sides disagree about the

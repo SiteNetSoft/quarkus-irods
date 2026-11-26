@@ -33,6 +33,23 @@ import io.vertx.core.net.NetSocket;
  * Failure: a socket close, socket error, decoder error, unsolicited message or connection-fatal
  * status fails the in-flight and every queued request with {@link IrodsConnectionException},
  * closes the socket and makes the connection permanently unusable (fail closed).
+ * <p>
+ * Server-to-client requests: a few iRODS APIs do not answer with one reply. Instead the agent
+ * sends a reply whose status is a positive "sentinel" between 99999990 and 99999999 (see
+ * {@code rodsDef.h} in the iRODS sources) and then waits for the client to do something before it
+ * sends the real reply. Such a status is not a result, so it is never handed to the caller as one:
+ * <ul>
+ * <li>SYS_SVR_TO_CLI_COLL_STAT (99999996) is a progress report of a recursive collection remove
+ * (rcRmColl). The agent then reads exactly 4 bytes from the socket: the int
+ * SYS_CLI_TO_SVR_COLL_STAT_REPLY (99999997), big-endian (network byte order), with no frame
+ * around it. A request sent with {@link #requestWithCollectionProgress} gets that answer from
+ * here, for as many progress reports as come, and completes with the final reply.</li>
+ * <li>Every other sentinel, and a progress report to any other request, is something this client
+ * cannot serve (for example SYS_SVR_TO_CLI_MSI_REQUEST, 99999995, where a rule asks the client to
+ * upload or download a local file). The agent is now waiting for an answer we will not give, so
+ * the connection is failed closed: the request fails with {@link IrodsConnectionException} and
+ * the socket is closed, which makes the agent give up.</li>
+ * </ul>
  */
 public final class IrodsConnection {
 
@@ -40,22 +57,39 @@ public final class IrodsConnection {
     private static final String API_REPLY = "RODS_API_REPLY";
     private static final String DISCONNECT = "RODS_DISCONNECT";
 
+    // Positive statuses with which an agent asks the client to act before it sends the real reply
+    // (iRODS rodsDef.h). Values from the iRODS sources; irods4j does not define them.
+    /** Lowest sentinel status (SYS_SVR_TO_CLI_PUT_ACTION). */
+    private static final int FIRST_SENTINEL = 99999990;
+    /** Highest status of the sentinel range. */
+    private static final int LAST_SENTINEL = 99999999;
+    /** The agent asks the client to run a client-side microservice (rule msiDataObjPut/Get). */
+    static final int SYS_SVR_TO_CLI_MSI_REQUEST = 99999995;
+    /** Progress report of a recursive collection operation; the agent waits for an acknowledgement. */
+    static final int SYS_SVR_TO_CLI_COLL_STAT = 99999996;
+    /** The client's acknowledgement of a progress report: this int, 4 bytes big-endian, no frame. */
+    static final int SYS_CLI_TO_SVR_COLL_STAT_REPLY = 99999997;
+
     /** A frame to send and the caller waiting for its reply. */
     private static final class Pending {
         final IrodsFrame frame;
         final UniEmitter<? super IrodsFrame> emitter;
         /** The reply type this request must get (RODS_API_REPLY), or null to accept any (raw exchange). */
         final String expectedReplyType;
+        /** True if collection progress reports to this request are acknowledged (see the class comment). */
+        final boolean acceptsCollectionProgress;
         /**
          * Set by Mutiny when the subscriber goes away. While the request is still queued that can
          * only mean it was cancelled; volatile because cancellation may come from any thread.
          */
         volatile boolean terminated;
 
-        Pending(IrodsFrame frame, UniEmitter<? super IrodsFrame> emitter, String expectedReplyType) {
+        Pending(IrodsFrame frame, UniEmitter<? super IrodsFrame> emitter, String expectedReplyType,
+                boolean acceptsCollectionProgress) {
             this.frame = frame;
             this.emitter = emitter;
             this.expectedReplyType = expectedReplyType;
+            this.acceptsCollectionProgress = acceptsCollectionProgress;
             emitter.onTermination(() -> terminated = true);
         }
     }
@@ -116,10 +150,27 @@ public final class IrodsConnection {
      * Uni with the matching {@code IrodsException}. Lazy: nothing is sent until subscription.
      */
     public Uni<IrodsReply> request(int apiNumber, Object bodyPi, Buffer bytes) {
+        return request(apiNumber, bodyPi, bytes, false);
+    }
+
+    /**
+     * As {@link #request}, for an API that may send collection progress reports before its reply
+     * (rcRmColl with the recursive flag). Each SYS_SVR_TO_CLI_COLL_STAT report is acknowledged
+     * on the event loop, and the Uni completes with the final reply. The acknowledging goes on
+     * even if the caller cancels, so the connection stays in step. Any other sentinel status
+     * still fails the connection closed.
+     */
+    public Uni<IrodsReply> requestWithCollectionProgress(int apiNumber, Object bodyPi, Buffer bytes) {
+        return request(apiNumber, bodyPi, bytes, true);
+    }
+
+    private Uni<IrodsReply> request(int apiNumber, Object bodyPi, Buffer bytes, boolean acceptsCollectionProgress) {
         Objects.requireNonNull(bytes, "bytes");
         return Uni.createFrom().deferred(() -> {
             Buffer body = bodyPi == null ? Buffer.buffer() : codec.toXml(bodyPi);
-            return exchange(IrodsFrame.of(API_REQUEST, apiNumber, body, Buffer.buffer(), bytes), API_REPLY);
+            IrodsFrame frame = IrodsFrame.of(API_REQUEST, apiNumber, body, Buffer.buffer(), bytes);
+            return Uni.createFrom().<IrodsFrame>emitter(emitter -> context.runOnContext(
+                    v -> enqueue(new Pending(frame, emitter, API_REPLY, acceptsCollectionProgress))));
         }).map(this::toReply);
     }
 
@@ -152,7 +203,7 @@ public final class IrodsConnection {
     /** As {@link #exchange(IrodsFrame)}; a reply of another type than {@code expectedReplyType} breaks the connection. */
     private Uni<IrodsFrame> exchange(IrodsFrame frame, String expectedReplyType) {
         return Uni.createFrom().emitter(emitter -> context.runOnContext(
-                v -> enqueue(new Pending(frame, emitter, expectedReplyType))));
+                v -> enqueue(new Pending(frame, emitter, expectedReplyType, false))));
     }
 
     /**
@@ -279,9 +330,13 @@ public final class IrodsConnection {
                     "Expected " + inFlight.expectedReplyType + " but got " + type, null));
             return;
         }
+        int status = frame.header().intInfo;
+        if (API_REPLY.equals(type) && isSentinel(status)) {
+            onSentinel(status);
+            return;
+        }
         Pending answered = inFlight;
         inFlight = null;
-        int status = frame.header().intInfo;
         boolean fatal = status < 0 && ErrorMapping.isFatalInReply(status);
         if (fatal) {
             broken = true; // set before completing, so the caller already sees isUsable() == false
@@ -293,6 +348,38 @@ public final class IrodsConnection {
         } else {
             sendNext();
         }
+    }
+
+    private static boolean isSentinel(int status) {
+        return status >= FIRST_SENTINEL && status <= LAST_SENTINEL;
+    }
+
+    /**
+     * The in-flight request got a sentinel status instead of its reply (see the class comment).
+     * Either acknowledge a progress report and keep waiting for the real reply, or fail closed.
+     */
+    private void onSentinel(int status) {
+        if (status == SYS_SVR_TO_CLI_COLL_STAT && inFlight.acceptsCollectionProgress) {
+            // The agent now blocks reading 4 bytes. Buffer.appendInt writes big-endian, which is
+            // the network byte order the agent's ntohl() expects. inFlight stays occupied: the
+            // next frame (another report, or the final reply) is still this request's.
+            Buffer ack = Buffer.buffer(4).appendInt(SYS_CLI_TO_SVR_COLL_STAT_REPLY);
+            socket.write(ack).onFailure(t -> fail(
+                    connectionError(IRODSErrorCodes.SYS_SOCK_WRITE_ERR, "Write failed", t)));
+            return;
+        }
+        if (status == SYS_SVR_TO_CLI_MSI_REQUEST) {
+            fail(connectionError(IRODSErrorCodes.SYS_SVR_TO_CLI_MSI_NO_EXIST,
+                    "The server asked this client to run a client-side microservice (SYS_SVR_TO_CLI_MSI_REQUEST,"
+                            + " sent by msiDataObjPut or msiDataObjGet in a rule); this client cannot, so the"
+                            + " connection was dropped",
+                    null));
+            return;
+        }
+        fail(connectionError(IRODSErrorCodes.SYS_NOT_SUPPORTED,
+                "The server sent status " + status + ", a request to the client that this call does not"
+                        + " support; the connection was dropped",
+                null));
     }
 
     private void fail(IrodsConnectionException error) {
