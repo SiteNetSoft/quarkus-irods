@@ -44,8 +44,16 @@ import io.vertx.core.buffer.Buffer;
 
 /**
  * Blocking view of an {@link IrodsClient}: every {@code Uni} method becomes a plain return
- * (waiting with {@code await().indefinitely()}; the pool's acquire timeout already bounds the
- * wait for a connection), and the streaming methods become {@link InputStream} / {@link Stream}.
+ * (waiting with {@code await().indefinitely()}), and the streaming methods become
+ * {@link InputStream} / {@link Stream}.
+ * <p>
+ * <b>How long a call can block.</b> The pool's acquire timeout bounds only the wait for a free
+ * connection, and the connect timeout bounds opening and logging in a new one. Once a request is
+ * on the wire nothing here limits the wait for the server's answer: a hung agent or catalog
+ * blocks the calling thread until the server answers or the socket fails. If you need a limit,
+ * use the async client ({@link #asyncClient()}) with {@code ifNoItem().after(...)}. A call cut
+ * short that way drops its connection instead of returning it to the pool, so the next caller
+ * never waits behind the unanswered request.
  * <p>
  * Must be called from a thread that may block: a plain thread, a Quarkus {@code @Blocking}
  * method, or a Vert.x worker or virtual-thread verticle (results are not re-delivered on the caller's
@@ -57,9 +65,10 @@ import io.vertx.core.buffer.Buffer;
  * {@link #read} and {@link #write}, or {@code IrodsClient.open} on a worker thread through
  * {@link #asyncClient()}).
  * <p>
- * {@link #list}, {@link #queryStream} and {@link #metadata} return streams that hold a pooled
- * connection until they finish; close them (try-with-resources) if you stop early, which
- * cancels the underlying {@code Multi}.
+ * {@link #list}, {@link #queryStream} and {@link #metadata} return streams that read their rows
+ * page by page; each page takes a pooled connection for its one request and releases it, so a
+ * stream holds a connection only while a page is being fetched, not between pages. Close them
+ * (try-with-resources) if you stop early, which cancels the underlying {@code Multi}.
  */
 public final class BlockingIrodsClient implements AutoCloseable {
 

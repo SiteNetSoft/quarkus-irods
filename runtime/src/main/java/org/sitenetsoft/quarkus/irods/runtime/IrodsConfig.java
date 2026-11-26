@@ -82,7 +82,10 @@ public interface IrodsConfig {
     /** Data transfer settings. */
     Transfer transfer();
 
-    /** Resource (RESC_NAME) for new data objects. Unset: the server's default. */
+    /**
+     * Default resource for new data objects (sent as the DEF_RESC_NAME keyword when a call names
+     * no resource). Unset: the server's default.
+     */
     Optional<String> defaultResource();
 
     /** Authentication settings. */

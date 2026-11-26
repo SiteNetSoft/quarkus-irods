@@ -56,7 +56,7 @@ NOTE: This table is written by hand from `IrodsConfig`, `IrodsBuildTimeConfig` a
 | `quarkus.irods.default-resource`
 | `String`
 | server default
-| Resource (`RESC_NAME`) for new data objects.
+| Default resource for new data objects, used by `write`, `writeParallel`, `copy` and `open` in a create mode when the call names no resource. Sent as the `DEF_RESC_NAME` (`defRescName`) keyword, as the icommands send `irods_default_resource`: a default, not a target, so the server's create policy may still override it, and overwriting an object that already has a replica elsewhere does not add a replica here. A resource named in the call (`WriteOptions.resource`, `CopyOptions.destResource`, `OpenOptions.resource`) wins.
 
 | `quarkus.irods.app-name`
 | `String`
@@ -137,7 +137,7 @@ See xref:authentication.adoc[Authentication and TLS] for how these interact.
 | `quarkus.irods.pool.acquire-timeout`
 | `Duration`
 | `30s`
-| How long a caller waits for a free connection before failing with `IrodsPoolExhaustedException`.
+| How long a caller waits for a free connection before failing with `IrodsPoolExhaustedException`. Opening a new connection is bounded separately by `IrodsClientOptions.connectTimeout` (10 s by default; not a configuration key), which covers the TCP connect, the handshake and the login, including the authenticator's `credentials()` call. Neither limits a request that is already on the wire; see `BlockingIrodsClient`.
 
 | `quarkus.irods.pool.idle-timeout`
 | `Duration`

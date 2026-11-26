@@ -314,6 +314,15 @@ public final class IrodsClient implements AutoCloseable {
      * {@code opts.resource} and {@code opts.replicaNumber} pick the replica, {@code
      * opts.replicaToken} joins a replica another stream holds open for writing.
      * <p>
+     * Threading: the returned Uni delivers the stream (or the open's failure) on the caller's
+     * Vert.x context, like every other method. The stream's own calls ({@code read}, {@code
+     * write}, {@code seek}, {@code close}) do not: their Unis complete on the event loop of the
+     * stream's connection. Do not block in their callbacks, and hop back yourself (for example
+     * with {@code emitOn}) if your code must run on its own context.
+     * <p>
+     * To give up a write, call {@link IrodsDataObjectStream#abandon()}, not {@code close} with
+     * all flags false; see {@link IrodsDataObjectStream#close}.
+     * <p>
      * Not through {@link #call}: its {@code emitOn} hop could drop the stream if the subscriber
      * cancels while the hop waits on the caller's context, and the stream would never be closed.
      * The stream open does the hop itself, inside its guarded hand-off.

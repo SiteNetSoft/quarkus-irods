@@ -214,10 +214,14 @@ public final class IrodsDataObjectStream {
     }
 
     /**
-     * Closes the replica (rcReplicaClose) and then releases the connection. A writer closes with
-     * {@code updateSize} and {@code updateStatus} true, so the catalog gets the new size and the
-     * replica becomes good; an aborted write closes with all false. A second close fails with
+     * Closes the replica (rcReplicaClose) and then releases the connection. A finished write
+     * closes with {@code updateSize} and {@code updateStatus} true, so the catalog gets the new
+     * size and the replica becomes good. A read closes with all false. A second close fails with
      * {@link IllegalStateException}.
+     * <p>
+     * Do not end a failed or unwanted write with a close whose flags are false: the server then
+     * leaves the replica intermediate and locked (status 2) until an administrator fixes it. Call
+     * {@link #abandon()} instead.
      */
     public Uni<Void> close(boolean updateSize, boolean updateStatus, boolean computeChecksum) {
         return closeThen(updateSize, updateStatus, computeChecksum, conn -> Uni.createFrom().voidItem());
@@ -274,6 +278,11 @@ public final class IrodsDataObjectStream {
      * Dropping while a request is still in flight is safe: the connection is never used again, so
      * its late reply cannot reach another request, and the agent sees the closed socket.
      * Does nothing if the stream is already closed or being closed.
+     * <p>
+     * The agent's cleanup runs after it notices the closed socket, so the replica is unlocked a
+     * moment later, not when this method returns; an immediate retry may briefly see
+     * HIERARCHY_ERROR. Use it for a write you opened with {@code IrodsClient.open}; for a read,
+     * a plain {@link #close} is enough.
      */
     void abandon() {
         if (!closed.compareAndSet(false, true)) {

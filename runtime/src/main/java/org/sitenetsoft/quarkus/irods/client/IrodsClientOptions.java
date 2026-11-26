@@ -31,11 +31,14 @@ import io.vertx.core.net.TrustOptions;
  * @param encryptionHashRounds key-derivation hash rounds
  * @param appName sent in the startup pack; the server shows it as the client program
  * @param tcpNoDelay disable Nagle's algorithm
- * @param connectTimeout limit for the TCP connect and for the handshake that follows
+ * @param connectTimeout limit for the TCP connect, for the handshake that follows, and, separately,
+ *        for the login (the authenticator's credentials call plus the authentication round trips)
  * @param pool connection pool settings
  * @param chunkSize bytes per read/write call, 64 KiB to 32 MiB
  * @param parallelStreams connections used by parallel transfers
- * @param defaultResource resource for new data objects, or null for the server's default
+ * @param defaultResource default resource for new data objects when a call names none (sent as
+ *        the DEF_RESC_NAME keyword, as the icommands send irods_default_resource), or null for the
+ *        server's default
  */
 public record IrodsClientOptions(
         String host,
