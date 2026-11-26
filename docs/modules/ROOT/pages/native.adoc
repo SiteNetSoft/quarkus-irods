@@ -8,7 +8,7 @@ The extension supports native executables. The deployment module registers what 
 == Status
 
 * Tested: the `integration-tests` module runs its REST tests against a real server as a native executable (built with Mandrel 25, `testNative`), covering connect, native authentication, reads, writes, parallel writes, listing and queries.
-* TLS: the extension asks Quarkus to include SSL support in the native executable (`ExtensionSslNativeSupportBuildItem`, checked by a deployment test). A native executable that actually performs the TLS upgrade has not been run yet: the native integration tests still use plain TCP. The TLS variant of the Dev Service (`quarkus.irods.devservices.tls=true`) makes such a run possible, but it has not been done. Test your own TLS setup in native mode before relying on it.
+* TLS: the extension asks Quarkus to include SSL support in the native executable (`ExtensionSslNativeSupportBuildItem`, checked by a deployment test). The native integration tests have also been run once by hand over TLS, with `QUARKUS_IRODS_DEVSERVICES_TLS=true` set in the environment (negotiation `require`, against the 5.1.0 image), and all passed. CI still runs them over plain TCP only. Test your own TLS setup in native mode before relying on it.
 
 == Building
 
