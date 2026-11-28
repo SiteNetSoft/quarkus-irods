@@ -15,6 +15,7 @@ import org.sitenetsoft.quarkus.irods.client.IrodsClient;
 import org.sitenetsoft.quarkus.irods.client.IrodsClientOptions;
 import org.sitenetsoft.quarkus.irods.client.pool.PoolOptions;
 
+import io.quarkus.runtime.Startup;
 import io.quarkus.tls.TlsConfiguration;
 import io.quarkus.tls.TlsConfigurationRegistry;
 import io.vertx.core.Vertx;
@@ -26,7 +27,17 @@ import io.vertx.core.Vertx;
  * through the injected proxy, not at boot. That is what lets the application start without a zone or a
  * server: a missing zone fails on first use. Creating the client opens no connection; the pool connects
  * on demand.
+ *
+ * <p>The producer itself is created at startup ({@code @Startup}), on the main thread. Its
+ * {@link IrodsConfig} is a synthetic CDI bean, and ArC builds it by loading
+ * {@code jakarta.enterprise.inject.spi.InjectionPoint} through the current thread's context class loader.
+ * The class loaded that way has to be the application's own copy. If the first call on the client came
+ * from a thread with another context class loader (a ForkJoinPool common-pool worker, used by
+ * CompletableFuture.runAsync, has the system class loader), dev and test mode would load a second
+ * copy of that class. The config bean would then fail with "A synthetic injection point was not
+ * declared". Creating the producer at startup avoids this. Nothing here needs a zone or a server.
  */
+@Startup
 @Singleton
 public class IrodsClientProducer {
 
