@@ -347,9 +347,12 @@ public final class IrodsClient implements AutoCloseable {
             // Only the modes that may create the object use the default resource. With no
             // resource named they are a whole-object put (PUT_OPR): an existing object is written
             // in its existing replica, never given a second one on the default resource.
+            // An open that picks its replica by number or joins one by token is neither: the
+            // replica is already chosen, so no default resource and no PUT_OPR.
             boolean creates = mode == OpenMode.WRITE_TRUNCATE || mode == OpenMode.WRITE_APPEND;
+            boolean picksReplica = opts.replicaNumber() != null || opts.replicaToken() != null;
             int oprType = IrodsDataObjectStream.NO_OPR_TYPE;
-            if (creates && opts.resource() == null) {
+            if (creates && opts.resource() == null && !picksReplica) {
                 putDefaultResource(keywords);
                 oprType = IrodsDataObjectStream.PUT_OPR;
             }
