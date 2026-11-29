@@ -315,7 +315,7 @@ clamp.
 | `pool.validation-interval` | `60s` | |
 | `transfer.chunk-size` | `4MB` | Per read/write request. |
 | `transfer.parallel-streams` | `4` | Default for `writeParallel`; capped by `pool.max-size - 1`. |
-| `default-resource` | | `RESC_NAME` keyword on create. |
+| `default-resource` | | `DEF_RESC_NAME` (`defRescName`) keyword on create (`write`, `writeParallel`, `copy`, `open` in a create mode) when the call names no resource. Changed from `RESC_NAME` in the final review (I1): for a create the server treats `rescName`/`destRescName` as a target (an overwrite would add a replica there) and `defRescName` as the default, which is what the icommands send for `irods_default_resource`. |
 | `devservices.*` | | Build-time: `enabled`, `image-name`, `port`, `zone`, `username`, `password`, `shared`, `service-name`. |
 | `health.enabled` | `true` | Build-time. |
 

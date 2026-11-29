@@ -1,0 +1,34 @@
+= Releasing
+:description: Artifacts, the dev images, and the CI workflows.
+
+include::./includes/attributes.adoc[]
+
+Two artifacts are published under `org.sitenetsoft`; `integration-tests` is not.
+
+[cols="2,3"]
+|===
+| Coordinates | Contents
+
+| `quarkus-irods`
+| Runtime. Applications declare this one.
+
+| `quarkus-irods-deployment`
+| Build-time augmentation. Resolved by Quarkus from the runtime jar; never declared directly.
+|===
+
+IMPORTANT: The artifact ids must stay exactly as above. The runtime jar's descriptor names its deployment artifact, and Quarkus resolves the deployment module from it at build time. The ids live in one place, the `publishedArtifactIds` map in the root `build.gradle`.
+
+Signing uses the `SIGNING_KEY` and `SIGNING_PASSWORD` properties or environment variables; local builds and `-SNAPSHOT` versions are not signed. `./gradlew publish` stages a Central bundle in `build/staging-deploy`. There is no release workflow yet.
+
+== Dev images
+
+The Dev Service images `{dev-image}:5.1.0` and `{dev-image}:4.3.5` are built from `devservices-image/irods5` and `devservices-image/irods4`. The workflow `.github/workflows/devservices-image.yml` builds and pushes both tags to GitHub Container Registry with the workflow's `GITHUB_TOKEN`. It runs on manual dispatch and on pushes that touch `devservices-image/**`.
+
+The first publish of each package creates it as private. Make the package public in the GitHub package settings so that the Dev Service can pull it, and link it to the repository.
+
+== CI
+
+`.github/workflows/ci.yml` runs on pushes and pull requests to `main`:
+
+* `build`: a matrix over server versions `5.1.0` and `4.3.5`. It builds the dev image with `docker build`, tags it with the registry name so the test fixture finds it locally, and runs `./gradlew build` with `-Dirods.test.image` set. The real-server tests (`:runtime:realServerTest`) run on both versions. The integration-tests module uses the default 5.1.0 image, so it runs on the 5.1.0 job only.
+* `native`: builds the 5.1.0 image and runs `:integration-tests:testNative` with the capped native build arguments.

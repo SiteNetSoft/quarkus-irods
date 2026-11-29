@@ -1,0 +1,51 @@
+= Dev Services
+:description: The iRODS Dev Service: image, building it locally, what it injects, sharing, and the negotiation downgrade.
+
+include::./includes/attributes.adoc[]
+
+In dev and test mode, when `quarkus.irods.host` is not set and a container runtime (Docker or Podman) is available, the extension starts an iRODS server container and points the client at it. Nothing needs configuring.
+
+== The image
+
+The Dev Service uses `{dev-image}:5.1.0` by default. It is an all-in-one image: iRODS and its PostgreSQL catalog in one container, zone `tempZone`, admin `rods` with password `rods`, resources `demoResc` and `altResc`, plain TCP by default (`CS_NEG_REFUSE`), TLS on request (see below). It is for development and tests, never production.
+
+Until the image is published to the registry, build it locally. The Dev Service uses the local image and never pulls the default image name:
+
+[source,shell]
+----
+devservices-image/build.sh 5.1.0     # or 4.3.5
+----
+
+The script uses Podman with `--format docker`, which keeps the image's `HEALTHCHECK`. With Docker, `docker build -t {dev-image}:5.1.0 devservices-image/irods5` does the same (use `irods4` for 4.3.5).
+
+To use another image, set `quarkus.irods.devservices.image-name`. Any image other than the default is pulled as usual, and must behave like the dev image (same setup marker, same credentials unless you also set the `devservices.*` credentials).
+
+== What it injects
+
+The Dev Service sets these for the application:
+
+* `quarkus.irods.host` and `quarkus.irods.port`: the container's address (a random free port unless `devservices.port` is set).
+* `quarkus.irods.zone`, `username`, `password`: from `quarkus.irods.devservices.*` (`tempZone`, `rods`, `rods`).
+* `quarkus.irods.negotiation=refuse`, with a warning in the log. By default the dev image serves plain TCP, so a client with the default `require` could not connect. See xref:authentication.adoc[Authentication and TLS]. With `devservices.tls=true` this is replaced, see below.
+
+Readiness is checked by a marker file written at the end of the image's first-boot setup and by a real login with the injected credentials, so the application starts only against a server that accepts it.
+
+== TLS
+
+With `quarkus.irods.devservices.tls=true` (default `false`) the Dev Service:
+
+* generates a self-signed RSA certificate for `localhost` (also valid for `127.0.0.1` and `::1`, ten years) in `<build dir>/irods-devservices/` (for Gradle `build/irods-devservices/`) and keeps it while the files exist; delete the directory for a new one,
+* mounts that directory read-only into the container and passes `IRODS_TLS_CERT` and `IRODS_TLS_KEY`. The image's entrypoint then sets the server to `CS_NEG_REQUIRE` with that certificate (both the 5.1.0 and the 4.3.5 image). Without these variables the image keeps `CS_NEG_REFUSE`,
+* registers the TLS registry configuration `irods-devservices` (the certificate is the only trust; host name checks are off because the certificate is pinned) and injects `quarkus.irods.tls-configuration-name=irods-devservices` and `quarkus.irods.negotiation=require`. The refuse warning is not logged. The readiness probe uses TLS too.
+
+The certificate and the image's Diffie-Hellman parameters (the standard `ffdhe2048` group) are for development and tests only. You must rebuild the images with `build.sh` once to get the TLS support. A TLS container and a plain one cannot share a label: give the TLS application its own `devservices.service-name` (or `shared=false`).
+
+== Sharing and reuse
+
+With `quarkus.irods.devservices.shared=true` (the default), the container carries the label `quarkus-dev-service-irods=irods` and another application in dev mode finds and reuses it, as does a live reload of the same application.
+
+A reused container is probed first: the setup marker must exist, and a login with the configured credentials must succeed within 30 seconds. If not, startup fails with a message naming the container and the label instead of injecting settings that do not work, for example when another application started the container with other credentials. Stop that container, or give this application a different `devservices.service-name`, or set `shared=false`.
+
+== Turning it off
+
+Set `quarkus.irods.devservices.enabled=false`, or set `quarkus.irods.host` (any value). With no container runtime available the Dev Service is skipped and logs how to configure the host.

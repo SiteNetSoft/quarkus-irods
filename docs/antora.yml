@@ -1,0 +1,5 @@
+name: quarkus-irods
+title: Quarkus iRODS
+version: dev
+nav:
+  - modules/ROOT/nav.adoc

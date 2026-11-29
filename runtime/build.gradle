@@ -1,0 +1,65 @@
+plugins {
+    id 'io.quarkus.extension'
+    id 'java-library'
+}
+
+dependencies {
+    implementation enforcedPlatform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
+    api 'io.quarkus:quarkus-arc'
+    api 'io.quarkus:quarkus-vertx'
+    api 'io.quarkus:quarkus-tls-registry'
+    // Marks the extension as a Dev Services provider (the Dev Services framework checks for it).
+    implementation 'io.quarkus:quarkus-devservices'
+    api 'io.smallrye.reactive:mutiny'
+    // Optional integrations: classes that use these are registered only when the capability is present
+    // (see IrodsProcessor), so apps without them never load those classes.
+    compileOnly 'io.quarkus:quarkus-smallrye-health'
+    compileOnly 'io.quarkus:quarkus-micrometer'
+
+    // api, not implementation: public types expose irods4j (IrodsReply.error is an RError_PI, the
+    // low-level request takes packing-instruction objects), so consumers need it to compile.
+    api('org.irods:irods4j:0.8.0') {
+        exclude group: 'org.apache.logging.log4j', module: 'log4j-core'
+    }
+
+    annotationProcessor enforcedPlatform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
+    annotationProcessor 'io.quarkus:quarkus-extension-processor'
+
+    testImplementation enforcedPlatform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testImplementation 'org.assertj:assertj-core:3.27.7'
+    testImplementation 'org.testcontainers:testcontainers'
+    testImplementation 'io.micrometer:micrometer-core'
+    // Lets Vert.x SelfSignedCertificate generate test certificates (TLS tests).
+    testImplementation 'org.bouncycastle:bcpkix-jdk18on'
+}
+
+// Tests tagged "real-server" need a container runtime and the local dev images
+// (devservices-image/build.sh); they run in realServerTest, not in test.
+tasks.named('test') {
+    useJUnitPlatform {
+        excludeTags 'real-server'
+    }
+}
+
+def realServerTest = tasks.register('realServerTest', Test) {
+    description = 'Runs the tests tagged real-server against an iRODS dev image.'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform {
+        includeTags 'real-server'
+    }
+    // Which image: -Dirods.test.image=ghcr.io/sitenetsoft/quarkus-irods-dev:4.3.5 on the Gradle
+    // command line. Unset, IrodsServerFixture uses the 5.1.0 image.
+    def image = providers.systemProperty('irods.test.image')
+    if (image.isPresent()) {
+        systemProperty 'irods.test.image', image.get()
+    }
+    shouldRunAfter tasks.named('test')
+}
+
+tasks.named('check') {
+    dependsOn realServerTest
+}

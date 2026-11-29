@@ -1,0 +1,60 @@
+= Queries, Metadata and Rules
+:description: GenQuery2 and specific queries, listing, metadata and ACL operations, and running rules safely.
+
+include::./includes/attributes.adoc[]
+
+== GenQuery2
+
+[source,java]
+----
+Uni<GenQuery2Result> r = irods.query(
+        "select COLL_NAME, DATA_NAME where COLL_NAME = " + GenQuery2.literal(collection),
+        QueryOptions.defaults());
+----
+
+* Values come back as strings, in select-list order. No rows is an empty result, not an error.
+* `query` is bounded. Without a `LIMIT` or `OFFSET` of your own the client appends `LIMIT 10001`, and fails with an `IrodsException` if more than 10000 rows come back. The server would otherwise stop at 256 rows without telling you. A query that has its own `LIMIT` or `OFFSET` runs as written.
+* For big results use `queryStream`. It appends `LIMIT n OFFSET k` itself (`QueryOptions.pageSize` rows per request, default 1000), asks for a page only when the subscriber needs a row beyond the previous page, and uses a connection per page only while that page is in flight. Give the query an `ORDER BY` so pages line up. A query that already holds `LIMIT` or `OFFSET` is rejected with `IllegalArgumentException`.
+
+=== Putting data into a query
+
+NOTE: `GenQuery2` lives in `org.sitenetsoft.quarkus.irods.client.internal`. It is internal API: an escaping helper that may change without notice.
+
+Never concatenate untrusted text into a query. `GenQuery2.literal(String)` returns a quoted literal that the server reads back as exactly your string: single quotes are doubled and nothing else needs escaping (a backslash is an ordinary character). It refuses with `IllegalArgumentException` the characters a request cannot carry faithfully: NUL and the other control characters except tab and newline, DEL, the C1 controls, U+FFFE, U+FFFF and unpaired surrogates. The request is XML, which rewrites some of those on the way, and the server does not read them back, so they would silently match something else.
+
+In a `LIKE` pattern the database treats the backslash as the escape character, so `\%`, `\_` and `\\` stand for the literal characters. GenQuery2 has no `ESCAPE` clause.
+
+== Listing
+
+`list(collection, ListOptions)` returns the entries of a collection: sub-collections first, then data objects, each group in path order. `recursive` descends into every sub-collection; a data object with several replicas is one entry.
+
+* A path that does not exist fails with `IrodsNotFoundException`.
+* A path that is a data object fails with an `IrodsException` carrying `NOT_A_COLLECTION`.
+* An existing empty collection lists as empty.
+* Paths are matched literally: `'`, `%`, `_`, spaces and non-ASCII are ordinary characters, and the client re-checks every returned path against the exact prefix.
+
+== Specific queries
+
+`specificQuery(alias, args)` runs a pre-defined specific query by alias (`ls` lists the aliases) with up to ten bind arguments, and reads all pages the server offers. An unknown alias fails with `CAT_UNKNOWN_SPECIFIC_QUERY`.
+
+== Metadata and ACLs
+
+Metadata is attached to an `IrodsEntity`: `DataObject`, `Collection`, `Resource` or `User`. `addMetadata`, `removeMetadata` and `setMetadata` change one AVU; `atomicMetadata` applies a list of `AvuOperation`s in one server-side transaction; `metadata` streams the AVUs of an entity. Adding an AVU the entity already has fails.
+
+`setPermission(path, user, zone, Permission, recursive)` and the transactional `atomicAcl` change access control. `Permission.NULL` removes a grant.
+
+== Rules
+
+[source,java]
+----
+irods.executeRule("*out = 'hello'", Map.of(), List.of("*out"), RuleOptions.defaults());
+----
+
+`executeRule` sends rule-language code to the server and returns the requested output variables plus what the rule wrote to stdout and stderr.
+
+WARNING: The rule text runs with the privileges of the authenticated user and is not sanitised. Never build it from untrusted input. Pass data through `inputs`: values travel as separate string parameters and never become rule text. The text is wrapped as `@external rule { ... }`, so an unbalanced closing brace ends the rule body early, and a trailing `#` comment swallows the wrapper's closing brace.
+
+* Variable names, in `inputs` and `outputs`, must look like `*name` (letters, digits, underscore); otherwise `IllegalArgumentException`.
+* Only string (`STR_PI`) outputs are supported. A requested output the server does not return fails the call; there is no partial result. An output returned but not requested is ignored.
+* A failing rule (for example `fail(-1000)`) fails with an `IrodsException` carrying the server's negative code.
+* `RuleOptions.ruleEngineInstance` selects the rule engine instance.

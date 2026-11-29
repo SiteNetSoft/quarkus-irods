@@ -1,0 +1,21 @@
+plugins {
+    id 'io.quarkus'
+}
+
+dependencies {
+    implementation enforcedPlatform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
+    implementation project(':runtime')
+    implementation 'io.quarkus:quarkus-rest-jackson'
+
+    testImplementation 'io.quarkus:quarkus-junit5'
+    testImplementation 'io.rest-assured:rest-assured'
+    testImplementation 'org.assertj:assertj-core:3.27.7'
+    // InteropTest and LowLevelExampleTest use irods4j classes. They come from the runtime, which
+    // exposes irods4j as an api dependency (with log4j-core excluded), just as any consumer gets them.
+}
+
+// The dev image is started by the Dev Service through Testcontainers; point it at Podman.
+// (Set DOCKER_HOST and TESTCONTAINERS_RYUK_DISABLED in the environment, see the task brief.)
+tasks.named('test') {
+    useJUnitPlatform()
+}

@@ -1,0 +1,60 @@
+= Low-Level Access
+:description: The withConnection escape hatch, request, and the iRODS frame format.
+
+include::./includes/attributes.adoc[]
+
+The typed methods of `IrodsClient` cover common operations. For an API the client does not wrap, use `withConnection`:
+
+[source,java]
+----
+Uni<T> withConnection(Function<IrodsConnection, Uni<T>> fn)
+----
+
+It takes one pooled connection, runs your function with it, and releases the connection when the returned `Uni` terminates. Do not keep the `IrodsConnection` after that.
+
+== `request`
+
+[source,java]
+----
+Uni<IrodsReply> request(int apiNumber, Object bodyPi, Buffer bytes)
+----
+
+Sends one `RODS_API_REQ` for the iRODS API number and returns the reply.
+
+* `bodyPi` is an irods4j packing-instruction object (a class from `org.irods.irods4j.low_level.protocol.packing_instructions`), serialised as XML, or `null` for an empty body.
+* `bytes` is the binary payload (`Buffer.buffer()` for none).
+* The `IrodsReply` holds `intInfo` (the API's status, which some APIs use as a result such as a file descriptor or byte count), the raw `body`, the parsed `error` section (or `null`), and the binary `bytes`. `reply.body(SomePI.class)` parses the body.
+* A negative status fails the `Uni` with an `IrodsException` carrying the server's error code; `IrodsNotFoundException`, `IrodsPermissionException` and `IrodsAuthenticationException` are subclasses for the common codes.
+
+[source,java]
+----
+// stat a path through the raw API (OBJ_STAT = 633)
+DataObjInp_PI in = new DataObjInp_PI();
+in.objPath = "/tempZone/home/rods";
+in.KeyValPair_PI = new KeyValPair_PI();   // an empty keyword list; the server requires the element
+irods.withConnection(conn -> conn.request(633, in, Buffer.buffer()))
+     .map(reply -> reply.body(RodsObjStat_PI.class));
+----
+
+== Rules of the road
+
+* Low-level calls never retry. A retry is your decision.
+* One connection carries one request at a time; the protocol has no message ids and no pipelining. Requests on one connection wait in a queue and are written after the previous reply arrived. If a request is cancelled after it was sent, the late reply is read and dropped so the next request gets its own reply.
+* Server-reported error codes do not close the connection. Only the framing and body-read codes (`SYS_HEADER_*_LEN_ERR`, `SYS_READ_MSG_BODY_INPUT_ERR`, `SYS_READ_MSG_BODY_LEN_ERR`), where the two sides may disagree on where the next message starts, break it, as do socket errors and unexpected messages, after which every queued request fails with `IrodsConnectionException` and the pool replaces the connection.
+* Use no connection after your `Uni` ends.
+
+== Frame format
+
+Every message in both directions is a frame:
+
+----
+[4 bytes, big-endian: length of the header XML]
+[header XML: MsgHeader_PI  (type, msgLen, errorLen, bsLen, intInfo)]
+[body   : msgLen   bytes, XML packing instruction]
+[error  : errorLen bytes, XML RError_PI]
+[bytes  : bsLen    bytes, binary payload]
+----
+
+`type` is `RODS_API_REQ` for a request, `RODS_API_REPLY` for a reply, `RODS_CONNECT` and `RODS_VERSION` during the handshake, and `RODS_DISCONNECT` to close. For a request, `intInfo` is the API number; for a reply, it is the status (negative on error). The three length fields tell the reader how many bytes follow for the body, error and binary sections. `IrodsFrame.of(...)` fills them from the section sizes.
+
+The codec (`PiCodec`) turns packing-instruction objects into XML and back. For the low-level protocol reference, see the iRODS documentation and the irods4j sources.

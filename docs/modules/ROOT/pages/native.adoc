@@ -1,0 +1,22 @@
+= Native Image
+:description: Building applications that use the iRODS extension as native executables.
+
+include::./includes/attributes.adoc[]
+
+The extension supports native executables. The deployment module registers what the irods4j packing-instruction classes need (reflection for the XML mapping, the StAX and Jackson XML service providers) and initialises the handshake class at run time, so a native build needs no extra configuration from you.
+
+== Status
+
+* Tested: the `integration-tests` module runs its REST tests against a real server as a native executable (built with Mandrel 25, `testNative`), covering connect, native authentication, reads, writes, parallel writes, listing and queries.
+* TLS: the extension asks Quarkus to include SSL support in the native executable (`ExtensionSslNativeSupportBuildItem`, checked by a deployment test). The native integration tests have also been run once by hand over TLS, with `QUARKUS_IRODS_DEVSERVICES_TLS=true` set in the environment (negotiation `require`, against the 5.1.0 image), and all passed. CI still runs them over plain TCP only. Test your own TLS setup in native mode before relying on it.
+
+== Building
+
+[source,shell]
+----
+./gradlew :integration-tests:testNative \
+    -Dquarkus.native.enabled=true -Dquarkus.package.jar.enabled=false \
+    -Dquarkus.native.additional-build-args=-J-XX:TieredStopAtLevel=1,--parallelism=8
+----
+
+The additional build arguments cap the native-image build's parallelism and keep its JIT at C1; they are optional on a normal build machine but harmless. The test needs a container runtime for the Dev Service and the local dev image (see xref:dev-services.adoc[Dev Services]).

@@ -1,0 +1,99 @@
+= Authentication and TLS
+:description: The three iRODS authentication schemes, the TLS policy and its require default, the Quarkus TLS registry, and the Dev Service downgrade.
+
+include::./includes/attributes.adoc[]
+
+== Schemes
+
+Choose one with `quarkus.irods.auth-scheme`.
+
+[cols="1,3"]
+|===
+| Scheme | Behaviour
+
+| `native` (default)
+| iRODS's challenge-response login. The server sends a challenge, the client answers with a digest of the challenge and the password; the password itself is not sent. Works with or without TLS.
+
+| `pam-password`
+| The password is sent to the server's PAM stack, which returns a time-limited iRODS password that the client then uses to log in. The PAM password travels over the connection, so TLS is required unless `quarkus.irods.auth.allow-insecure-pam=true`. `quarkus.irods.auth.ttl` asks for a lifetime in hours; `0` takes the server default.
+
+| `irods`
+| The scheme of the iRODS 5 authentication framework. The password or session token is sent over the connection, so the client requires TLS unless `quarkus.irods.auth.allow-insecure-irods-scheme=true`. A 5.1 server also refuses this scheme on plain TCP by itself, so the allow flag is only useful with servers that accept it.
+|===
+
+The insecure flags exist for tests and closed networks. Both checks happen before any secret is written to the socket.
+
+== Where the credentials come from
+
+The client user is `quarkus.irods.username` in `quarkus.irods.zone`. The secret is, in order:
+
+. an `IrodsAuthenticator` bean of your own, if the application has one (it is asked for credentials each time a connection has to authenticate, so it can supply a fresh token), else
+. `quarkus.irods.session-token`, else
+. `quarkus.irods.password`.
+
+[source,java]
+----
+@ApplicationScoped
+public class VaultAuthenticator implements IrodsAuthenticator {
+    @Override
+    public Uni<IrodsCredentials> credentials() {
+        return vault.fetch().map(IrodsCredentials.Password::new);
+    }
+}
+----
+
+`IrodsCredentials` values print as `Password[hidden]`, so logging one by accident does not leak it. For a proxy login, set `proxy-username` and `proxy-zone`.
+
+== TLS: `negotiation`
+
+iRODS decides on TLS by negotiation: the server announces a policy (`CS_NEG_REQUIRE`, `CS_NEG_DONT_CARE` or `CS_NEG_REFUSE`) and the client answers with its own. `quarkus.irods.negotiation` is the client's side.
+
+[cols="1,3"]
+|===
+| Value | Meaning
+
+| `require` (default)
+| TLS or no connection. Fails if the server refuses TLS.
+
+| `dont-care`
+| TLS if the server wants or allows it; plain TCP if the server refuses it.
+
+| `refuse`
+| Plain TCP or no connection. Fails if the server requires TLS.
+|===
+
+The default is `require` so that a misconfigured server cannot silently turn your connection into plain TCP. Every failed negotiation fails the connection; there is no fallback.
+
+After the TLS upgrade the client sends the encryption settings (`quarkus.irods.encryption.*`) the iRODS protocol expects.
+
+== TLS trust and certificates
+
+With no further configuration the JVM's default trust store is used and the server's host name is verified. To use your own trust store, a client certificate, or to adjust hostname verification, define a configuration in the https://quarkus.io/guides/tls-registry-reference[Quarkus TLS registry] and name it:
+
+[source,properties]
+----
+quarkus.tls.irods.trust-store.pem.certs=irods-ca.pem
+quarkus.irods.tls-configuration-name=irods
+quarkus.irods.negotiation=require
+----
+
+The trust store, the key store and the hostname-verification setting of that configuration are used for the upgrade. A name that does not exist in the registry fails on first use of the client. A registry configuration whose hostname-verification algorithm is `NONE` switches host name checks off; do that only for tests.
+
+== The Dev Service downgrade
+
+The dev image has no TLS certificate and its server policy is `CS_NEG_REFUSE`. The Dev Service therefore injects `quarkus.irods.negotiation=refuse` into the application and logs this warning once per container:
+
+----
+iRODS Dev Service: client-server negotiation set to 'refuse' (dev/test only, the dev image has no TLS certificate)
+----
+
+With `quarkus.irods.devservices.tls=true` the downgrade does not apply: see <<dev-service-tls>>.
+
+This applies to the Dev Service only. Pointing `quarkus.irods.host` at a real server turns the Dev Service off, and `negotiation` is back to `require`.
+
+Consequence for the schemes: on plain TCP, `native` works. `pam-password` and `irods` need TLS, so they cannot be exercised unless you set the corresponding `allow-insecure-*` flag (the 5.1 server itself still refuses the `irods` scheme on plain TCP).
+
+[#dev-service-tls]
+== The Dev Service with TLS
+
+`quarkus.irods.devservices.tls=true` starts the same image with a generated self-signed certificate (see xref:dev-services.adoc[Dev Services]). The server then requires TLS, the client uses `negotiation=require`, and no warning is logged. Over this connection the `pam-password` check for a secure connection passes (the image has no PAM configuration, so the login itself still fails). The `irods` scheme (5.1.0 image) works over this connection: the plain-TCP refusal is gone, and the image sets `authentication/password_storage_mode` to `both`, so the catalog also keeps the hashed password the `irods` scheme checks (with the server default `legacy` every `irods` login fails with `AUTHENTICATION_ERROR`, -178000). `native` keeps working too.

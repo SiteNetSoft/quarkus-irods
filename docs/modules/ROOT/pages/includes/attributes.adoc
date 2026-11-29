@@ -1,0 +1,3 @@
+:project-version: 0.1.0-SNAPSHOT
+:quarkus-version: 3.40.1
+:dev-image: ghcr.io/sitenetsoft/quarkus-irods-dev
